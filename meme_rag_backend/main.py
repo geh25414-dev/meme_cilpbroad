@@ -1,0 +1,1022 @@
+import asyncio
+import base64
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from typing import Optional
+
+import uvicorn
+import httpx
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from google_retriever import ResidentGoogleImagesRetriever  # noqa: E402
+from knowledge_distiller import (  # noqa: E402
+    approve_teach_miss_entry,
+    distill_media_bytes_to_kb,
+    get_media_distill_status,
+    get_teach_miss_queue,
+    ingest_reference_url,
+    process_teach_miss_gating_in_background,
+    submit_teach_miss_candidate,
+)
+from pipeline import (  # noqa: E402
+    STORAGE_DIR,
+    TRAINING_PAIRS_PATH,
+    _scrape_bing_images,
+    auto_learn_web_meme_to_kb,
+    condense_long_query_to_meme_name,
+    deduplicate_web_candidates_by_phash,
+    delete_meme_by_ref,
+    detect_query_language,
+    expand_web_query,
+    fetch_image_proxy_async,
+    find_kb_translation_for_long_query,
+    get_collection,
+    get_gemini_api_key,
+    get_status_info,
+    ingest_meme,
+    is_long_or_situational_query,
+    list_memes,
+    query_chromadb_track_a_hits,
+    query_local_spongebob_hits,
+    query_remote_gallery_hits,
+    query_search_miss_hits,
+    record_feedback,
+    rerank_web_grid,
+    search_meme_audios,
+    search_memes_with_expansion,
+)
+
+google_retriever = ResidentGoogleImagesRetriever()
+_WEB_SEARCH_CACHE: OrderedDict[tuple[str, str, bool], tuple[float, dict]] = OrderedDict()
+_WEB_CACHE_MAX_SIZE = 128
+_WEB_CACHE_TTL_SECONDS = 600.0
+
+_GIPHY_CACHE: OrderedDict[tuple[str, int], tuple[float, list[dict]]] = OrderedDict()
+_GIPHY_CACHE_MAX_SIZE = 128
+_GIPHY_CACHE_TTL_SECONDS = 600.0
+_giphy_http_client: Optional[httpx.AsyncClient] = None
+ENV_FILE_PATH = os.path.join(BASE_DIR, ".env")
+load_dotenv(ENV_FILE_PATH)
+
+
+class FeedbackRequest(BaseModel):
+    query: str
+    meme_id: str
+    file_path: str = ""
+    title: str = ""
+
+
+class DeleteMemeRequest(BaseModel):
+    meme_id: str = ""
+    file_path: str = ""
+    public_url: str = ""
+
+
+class WebExpandRequest(BaseModel):
+    query: str
+    mode: str = "meme"
+
+
+class WebRerankGridRequest(BaseModel):
+    query: str
+    image_urls: list[str]
+    top_k: int = 12
+
+
+class WebExpandAndRerankRequest(BaseModel):
+    query: str
+    mode: str = "meme"
+    image_urls: list[str] = []
+    top_k: int = 12
+
+
+class KnowledgeIngestRequest(BaseModel):
+    url: str
+    user_id: str = "default"
+
+
+class MemeSearchRequest(BaseModel):
+    q: str
+    top_k: int = 6
+    scope: str = "all"
+    item_ids: Optional[list[str]] = None
+
+
+class ConfigKeysRequest(BaseModel):
+    giphy_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+
+
+def _get_giphy_api_key() -> str:
+    load_dotenv(ENV_FILE_PATH, override=False)
+    return (os.environ.get("GIPHY_API_KEY") or "").strip()
+
+
+def _upsert_env_var(key: str, value: str) -> None:
+    lines: list[str] = []
+    if os.path.exists(ENV_FILE_PATH):
+        with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.startswith(f"{key}="):
+            new_lines.append(f"{key}={value}")
+            updated = True
+        else:
+            new_lines.append(line)
+    if not updated:
+        new_lines.append(f"{key}={value}")
+    with open(ENV_FILE_PATH, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+    os.environ[key] = value
+
+
+async def search_giphy(query: str, limit: int = 8) -> list[dict]:
+    """非同步呼叫 GIPHY API 取得高速無損 GIF（失敗或未設定 Key 時優雅降級回傳 []）。"""
+    global _giphy_http_client
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return []
+
+    api_key = _get_giphy_api_key()
+    if not api_key:
+        return []
+
+    cache_key = (clean_q.lower(), limit)
+    cached = _GIPHY_CACHE.get(cache_key)
+    if cached is not None:
+        ts, items = cached
+        if time.monotonic() - ts < _GIPHY_CACHE_TTL_SECONDS:
+            _GIPHY_CACHE.move_to_end(cache_key)
+            return [dict(x) for x in items]
+        _GIPHY_CACHE.pop(cache_key, None)
+
+    try:
+        if _giphy_http_client is None or _giphy_http_client.is_closed:
+            _giphy_http_client = httpx.AsyncClient(timeout=2.0)
+
+        resp = await _giphy_http_client.get(
+            "https://api.giphy.com/v1/gifs/search",
+            params={
+                "api_key": api_key,
+                "q": clean_q,
+                "limit": limit,
+                "rating": "pg-13",
+                "lang": "zh-TW",
+            },
+            timeout=2.0,
+        )
+        if resp.status_code == 429:
+            print(f"[GIPHY] 警告：遭遇 429 速率限制，已優雅降級略過 ({clean_q})")
+            return []
+        if resp.status_code != 200:
+            print(f"[GIPHY] 警告：HTTP {resp.status_code}，已略過 ({clean_q})")
+            return []
+
+        payload = resp.json()
+        data = payload.get("data") or []
+        results: list[dict] = []
+        for item in data:
+            images = item.get("images") or {}
+            still_obj = (
+                images.get("fixed_height_still")
+                or images.get("fixed_height_small_still")
+                or images.get("fixed_height_small")
+                or {}
+            )
+            full_obj = (
+                images.get("fixed_height")
+                or images.get("downsized_medium")
+                or {}
+            )
+            thumb_url = str(still_obj.get("url") or "").strip()
+            full_url = str(full_obj.get("url") or "").strip()
+            if not full_url and not thumb_url:
+                continue
+            results.append(
+                {
+                    "url": full_url or thumb_url,
+                    "full_url": full_url or thumb_url,
+                    "thumbnail_url": thumb_url or full_url,
+                    "title": str(item.get("title") or clean_q).strip() or clean_q,
+                    "source": "giphy",
+                    "is_animated": True,
+                    "match_reason": "",
+                }
+            )
+
+        _GIPHY_CACHE[cache_key] = (time.monotonic(), results)
+        if len(_GIPHY_CACHE) > _GIPHY_CACHE_MAX_SIZE:
+            _GIPHY_CACHE.popitem(last=False)
+        print(f"[GIPHY] 查詢 '{clean_q}' 成功取得 {len(results)} 筆無損 GIF")
+        return [dict(x) for x in results]
+    except Exception as exc:
+        print(f"[GIPHY] 警告：檢索失敗已優雅降級 ({type(exc).__name__}: {exc})")
+        return []
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _giphy_http_client
+    try:
+        get_gemini_api_key()
+    except Exception as exc:
+        print(f"[MemeRAG] 警告：API Key 初始化檢查未通過：{exc}")
+    get_collection()
+    _giphy_http_client = httpx.AsyncClient(timeout=2.0)
+    try:
+        await google_retriever.start()
+    except Exception as exc:
+        print(f"[GoogleRetriever] 警告：無法啟動瀏覽器，網頁搜圖功能暫時停用 ({exc})")
+    try:
+        yield
+    finally:
+        await google_retriever.stop()
+        if _giphy_http_client is not None and not _giphy_http_client.is_closed:
+            await _giphy_http_client.aclose()
+
+
+app = FastAPI(title="MemeRAG API", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+os.makedirs(STORAGE_DIR, exist_ok=True)
+
+
+@app.get("/")
+@app.get("/api/health")
+async def health_check():
+    status = get_status_info()
+    status["giphy_configured"] = bool(_get_giphy_api_key())
+    return status
+
+
+@app.get("/api/config/keys")
+async def get_config_keys():
+    return {
+        "has_gemini_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "has_giphy_key": bool(_get_giphy_api_key()),
+    }
+
+
+@app.post("/api/config/keys")
+async def update_config_keys(payload: ConfigKeysRequest):
+    updated: list[str] = []
+    if payload.giphy_api_key is not None:
+        _upsert_env_var("GIPHY_API_KEY", payload.giphy_api_key.strip())
+        _GIPHY_CACHE.clear()
+        _WEB_SEARCH_CACHE.clear()
+        updated.append("GIPHY_API_KEY")
+    if payload.gemini_api_key is not None and payload.gemini_api_key.strip():
+        _upsert_env_var("GEMINI_API_KEY", payload.gemini_api_key.strip())
+        _WEB_SEARCH_CACHE.clear()
+        updated.append("GEMINI_API_KEY")
+    return {
+        "status": "success",
+        "updated": updated,
+        "has_giphy_key": bool(_get_giphy_api_key()),
+    }
+
+
+@app.post("/api/memes/upload")
+async def upload_meme(
+    file: UploadFile = File(...),
+    user_hint: str = Form(default=""),
+    public_url: str = Form(default=""),
+    source_type: str = Form(default="notebook"),
+):
+    safe_name = os.path.basename(file.filename or "uploaded_meme.png")
+    save_path = os.path.join(STORAGE_DIR, safe_name)
+    with open(save_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    try:
+        result = ingest_meme(
+            save_path,
+            user_hint=user_hint,
+            public_url=public_url,
+            source_type=source_type,
+        )
+        return {"status": "success", "data": result}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"入庫解析失敗：{exc}") from exc
+
+
+@app.get("/api/memes/list")
+async def get_all_memes():
+    items = list_memes()
+    return {"count": len(items), "items": items}
+
+
+@app.post("/api/memes/delete")
+async def delete_meme(payload: DeleteMemeRequest):
+    return delete_meme_by_ref(
+        meme_id=payload.meme_id,
+        file_path=payload.file_path,
+        public_url=payload.public_url,
+    )
+
+
+@app.get("/api/memes/search")
+async def query_memes(
+    q: str,
+    top_k: int = 6,
+    scope: str = "all",
+    item_ids: Optional[str] = None,
+):
+    parsed_ids = (
+        [x.strip() for x in item_ids.split(",") if x.strip()]
+        if item_ids is not None
+        else None
+    )
+    return search_memes_with_expansion(
+        q,
+        top_k=top_k,
+        scope=scope,
+        item_ids=parsed_ids,
+    )
+
+
+@app.post("/api/memes/search")
+async def query_memes_post(payload: MemeSearchRequest):
+    return search_memes_with_expansion(
+        payload.q,
+        top_k=payload.top_k,
+        scope=payload.scope,
+        item_ids=payload.item_ids,
+    )
+
+
+class ClickFeedbackRequest(BaseModel):
+    query: str
+    title: str = ""
+    description: str = ""
+
+
+@app.post("/api/feedback/click")
+async def record_click_feedback_endpoint(payload: ClickFeedbackRequest):
+    """日常搜尋點擊自動累積訓練集：接收前端點擊的查詢與圖片標題描述，去重後寫入 training_pairs.jsonl。"""
+    import json
+    from datetime import datetime, timezone
+
+    clean_q = (payload.query or "").strip()
+    if not clean_q:
+        raise HTTPException(status_code=400, detail="query 不可為空")
+
+    pos_parts = [p.strip() for p in (payload.title, payload.description) if (p or "").strip()]
+    positive = " | ".join(pos_parts) if pos_parts else clean_q
+
+    existing_pairs: set[tuple[str, str]] = set()
+    if os.path.exists(TRAINING_PAIRS_PATH):
+        with open(TRAINING_PAIRS_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    eq = str(obj.get("query") or "").strip()
+                    ep = str(obj.get("positive") or obj.get("positive_doc") or "").strip()
+                    if eq and ep:
+                        existing_pairs.add((eq, ep))
+                except Exception:
+                    continue
+
+    if (clean_q, positive) in existing_pairs:
+        return {"status": "deduplicated", "query": clean_q, "added": False}
+
+    entry = {
+        "query": clean_q,
+        "positive": positive,
+        "positive_doc": positive,
+        "title": payload.title.strip(),
+        "source": "click_feedback",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(TRAINING_PAIRS_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    return {"status": "recorded", "query": clean_q, "added": True}
+
+
+@app.post("/api/memes/feedback")
+async def submit_feedback(payload: FeedbackRequest):
+    try:
+        res = record_feedback(
+            query=payload.query,
+            meme_id=payload.meme_id,
+            file_path=payload.file_path,
+            title=payload.title,
+        )
+        if payload.file_path and payload.file_path.strip().startswith(("http://", "https://")):
+            asyncio.create_task(
+                asyncio.to_thread(
+                    auto_learn_web_meme_to_kb,
+                    payload.query,
+                    payload.file_path,
+                    payload.title,
+                )
+            )
+            res["auto_learn_scheduled"] = True
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/web/search")
+async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
+    raw_query = re.sub(r"\s+", " ", (q or "").strip())
+    if not raw_query:
+        return {
+            "query": "",
+            "search_term": "",
+            "route_mode": "direct",
+            "route_hint": "",
+            "language": "zh-TW",
+            "type": type,
+            "expanded_keywords": [],
+            "results": [],
+        }
+
+    cache_key = (raw_query.lower(), type.lower(), ai_rerank)
+    cached = _WEB_SEARCH_CACHE.get(cache_key)
+    if cached is not None:
+        cached_ts, cached_payload = cached
+        if time.monotonic() - cached_ts < _WEB_CACHE_TTL_SECONDS:
+            _WEB_SEARCH_CACHE.move_to_end(cache_key)
+            return {**cached_payload, "query": q.strip(), "cached": True}
+        _WEB_SEARCH_CACHE.pop(cache_key, None)
+
+    gif_only = type.lower() == "gif"
+
+    # 優先檢索人工補圖學習錨點、本地《海綿寶寶》原版截圖與靜態截圖站知識庫
+    miss_hits: list[dict] = await asyncio.to_thread(query_search_miss_hits, raw_query, 6)
+    if gif_only:
+        miss_hits = [m for m in miss_hits if m.get("is_animated")]
+    spongebob_hits: list[dict] = []
+    gallery_hits: list[dict] = []
+    if not gif_only:
+        spongebob_hits, gallery_hits = await asyncio.gather(
+            asyncio.to_thread(query_local_spongebob_hits, raw_query, 12),
+            asyncio.to_thread(query_remote_gallery_hits, raw_query, 12),
+        )
+        priority_hits = sorted(
+            miss_hits + spongebob_hits + gallery_hits,
+            key=lambda x: x.get("score", 0),
+            reverse=True,
+        )
+        if priority_hits and (len(priority_hits) >= 6 or priority_hits[0].get("score", 0) >= 0.72):
+            if len(priority_hits) >= 6:
+                top_mode = (
+                    "search_miss_correction"
+                    if priority_hits[0].get("is_search_miss_anchor")
+                    else (
+                        "local_spongebob"
+                        if priority_hits[0].get("is_local_spongebob")
+                        else "remote_gallery"
+                    )
+                )
+                top_label = (
+                    "[補圖學習命中]"
+                    if top_mode == "search_miss_correction"
+                    else (
+                        "[海綿寶寶本地原圖]"
+                        if top_mode == "local_spongebob"
+                        else f"[{priority_hits[0].get('series', '台詞截圖庫')}]"
+                    )
+                )
+                payload = {
+                    "query": q.strip(),
+                    "search_term": raw_query,
+                    "route_mode": top_mode,
+                    "route_hint": f"{top_label} {raw_query}",
+                    "visual_rerank_used": False,
+                    "language": "zh-TW",
+                    "type": type,
+                    "expanded_keywords": [raw_query],
+                    "results": priority_hits[:12],
+                }
+                _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), payload)
+                if len(_WEB_SEARCH_CACHE) > _WEB_CACHE_MAX_SIZE:
+                    _WEB_SEARCH_CACHE.popitem(last=False)
+                return payload
+
+    kb_items: list[dict] = []
+    kb_extra_query: str = ""
+    kb_lore: str = ""
+    use_visual_rerank = False
+
+    if is_long_or_situational_query(raw_query):
+        # 第二分流：長句描述或純情緒／動作短詞 -> 本地知識庫語意翻譯 + Gemini 視覺網格重排
+        use_visual_rerank = bool(ai_rerank)
+        kb_res = await asyncio.to_thread(find_kb_translation_for_long_query, raw_query)
+        if kb_res and kb_res.get("standard_name"):
+            search_term = kb_res["standard_name"]
+            route_mode = "rag_translation"
+            route_hint = f"[知識庫翻譯 -> {search_term}]"
+            if kb_res.get("kb_item"):
+                kb_items.append(kb_res["kb_item"])
+                kb_lore = str(kb_res["kb_item"].get("match_reason") or "")
+        else:
+            search_term = await asyncio.to_thread(condense_long_query_to_meme_name, raw_query)
+            route_mode = "llm_condense"
+            route_hint = f"[知識庫翻譯 -> {search_term}]"
+    else:
+        # 第一分流：純專有名詞短詞（<= 8 字且非純情緒／動作）-> 徹底關閉視覺網格重排，保留 Google 原生排序
+        use_visual_rerank = False
+        search_term = raw_query
+        route_mode = "direct"
+        route_hint = f"[直搜原詞] {search_term}"
+        kb_items = await asyncio.to_thread(query_chromadb_track_a_hits, search_term, 1, search_term)
+        if kb_items:
+            top_kb = kb_items[0]
+            dist = float(top_kb.get("distance", 1.0))
+            if dist < 0.35:
+                aliases_list = top_kb.get("aliases_list") or []
+                main_name = aliases_list[0] if aliases_list else str(top_kb.get("title") or "").strip()
+                core_token = raw_query.split()[0].strip() if raw_query.split() else raw_query
+                if main_name and core_token and core_token not in main_name:
+                    kb_extra_query = f"{main_name} {core_token}".strip()
+                elif main_name and main_name != raw_query:
+                    kb_extra_query = main_name
+
+    lang = detect_query_language(search_term)
+    is_pure_en = bool(re.search(r"[A-Za-z]", search_term)) and not bool(
+        re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", search_term)
+    )
+    hl = "en" if is_pure_en else ("ja" if lang == "ja-JP" else "zh-TW")
+    gl = "US" if is_pure_en else ("JP" if lang == "ja-JP" else "TW")
+
+    q1 = search_term
+    q2 = f"{search_term} {'gif' if gif_only else 'meme'}" if is_pure_en else f"{search_term} 梗圖"
+    expanded_keywords = [q1, q2] + ([kb_extra_query] if kb_extra_query else [])
+
+    has_english = bool(re.search(r"[A-Za-z]", search_term))
+
+    async def _empty_list():
+        return []
+
+    g_coro1 = google_retriever.search_single(
+        query=q1, gif_only=gif_only, hl=hl, gl=gl, limit=12, source_label="Google 原詞"
+    )
+    g_coro2 = google_retriever.search_single(
+        query=q2, gif_only=gif_only, hl=hl, gl=gl, limit=12, source_label="Google 梗圖"
+    )
+    g_coro3 = (
+        google_retriever.search_single(
+            query=kb_extra_query, gif_only=gif_only, hl=hl, gl=gl, limit=10, source_label="知識庫主名稱關聯"
+        )
+        if kb_extra_query
+        else _empty_list()
+    )
+    giphy_coro = search_giphy(search_term, limit=8) if has_english else _empty_list()
+
+    res1, res2, res3, giphy_res = await asyncio.gather(
+        g_coro1, g_coro2, g_coro3, giphy_coro, return_exceptions=True
+    )
+
+    merged: list[dict] = [k for k in kb_items if not k.get("is_text_only_kb")]
+    if isinstance(res1, list):
+        merged.extend(res1)
+    if isinstance(res2, list):
+        merged.extend(res2)
+    if isinstance(res3, list):
+        merged.extend(res3)
+    if isinstance(giphy_res, list):
+        merged.extend(giphy_res)
+
+    if not merged:
+        mkt = "en-US" if is_pure_en else ("ja-JP" if lang == "ja-JP" else "zh-TW")
+        set_lang = "en" if is_pure_en else ("ja" if lang == "ja-JP" else "zh-Hant")
+        bing_items = await asyncio.to_thread(
+            _scrape_bing_images, q2, mkt, set_lang, 16, gif_only, "Bing 備援"
+        )
+        merged.extend(bing_items)
+
+    candidates = await asyncio.to_thread(
+        deduplicate_web_candidates_by_phash,
+        merged,
+        8,
+        12,
+    )
+
+    priority_combined = sorted(
+        miss_hits + spongebob_hits + gallery_hits,
+        key=lambda x: x.get("score", 0),
+        reverse=True,
+    )
+    if priority_combined:
+        p_urls = {x["url"] for x in priority_combined}
+        candidates = priority_combined + [c for c in candidates if c.get("url") not in p_urls]
+        candidates = candidates[:12]
+
+    # 第二分流（長句或純情緒短詞）才啟用 Gemini 視覺網格重排；純專有名詞短詞完全跳過
+    if use_visual_rerank and len(candidates) > 1:
+        top12 = candidates[:12]
+        fallback_map = {
+            c["url"]: c.get("full_url") or c.get("thumbnail_url", "")
+            for c in top12
+            if c.get("full_url") or c.get("thumbnail_url")
+        }
+        reranked = await asyncio.to_thread(
+            rerank_web_grid,
+            raw_query,
+            [c["url"] for c in top12],
+            12,
+            fallback_map,
+            kb_lore,
+        )
+        by_url = {c["url"]: c for c in top12}
+        excluded_urls = set(reranked.get("excluded_urls") or [])
+        reordered: list[dict] = []
+        used: set[str] = set()
+        # 知識庫置頂圖優先保留（僅保留非影片封面的乾淨圖源）
+        for c in top12:
+            if c.get("is_chroma_kb") and not c.get("is_text_only_kb") and c["url"] not in used:
+                used.add(c["url"])
+                reordered.append(c)
+        for hit in reranked.get("results") or []:
+            u = hit.get("url", "")
+            cand = by_url.get(u)
+            if cand and u not in used and u not in excluded_urls:
+                used.add(u)
+                cand_copy = dict(cand)
+                cand_copy["match_reason"] = hit.get("match_reason", "")
+                reordered.append(cand_copy)
+        for cand in top12:
+            if cand["url"] not in used and cand["url"] not in excluded_urls:
+                used.add(cand["url"])
+                reordered.append(cand)
+        if reordered:
+            candidates = reordered
+
+    payload = {
+        "query": q.strip(),
+        "search_term": search_term,
+        "route_mode": route_mode,
+        "route_hint": route_hint,
+        "visual_rerank_used": use_visual_rerank,
+        "language": lang,
+        "type": type,
+        "expanded_keywords": expanded_keywords,
+        "results": candidates[:12],
+    }
+    _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), payload)
+    if len(_WEB_SEARCH_CACHE) > _WEB_CACHE_MAX_SIZE:
+        _WEB_SEARCH_CACHE.popitem(last=False)
+
+    return payload
+
+
+def _read_local_meme_bytes(local_path: str) -> tuple[bytes, str]:
+    """直接從 local_path 讀取圖片位元組（Bytes）透過記憶體串流回傳，不在硬碟產生任何複製或暫存檔。"""
+    abs_path = os.path.abspath((local_path or "").strip())
+    allowed_roots = (os.path.abspath(BASE_DIR), os.path.abspath(STORAGE_DIR))
+    if not any(abs_path.startswith(r + os.sep) or abs_path == r for r in allowed_roots):
+        raise ValueError("安全防護：僅允許讀取知識庫目錄內的圖片")
+    ext = os.path.splitext(abs_path)[1].lower()
+    mime_map = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    if ext not in mime_map or not os.path.isfile(abs_path):
+        raise ValueError("找不到指定的本地圖片檔案")
+    with open(abs_path, "rb") as f:
+        return f.read(), mime_map[ext]
+
+
+@app.get("/api/local_meme/stream")
+async def stream_local_meme(local_path: str = ""):
+    try:
+        content, media_type = _read_local_meme_bytes(local_path)
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/web/image_proxy")
+async def image_proxy(
+    url: str = "",
+    static_frame: bool = False,
+    thumb: str = "",
+    local_path: str = "",
+):
+    if local_path:
+        try:
+            content, media_type = _read_local_meme_bytes(local_path)
+            return Response(
+                content=content,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not url:
+        raise HTTPException(status_code=400, detail="缺少 url 或 local_path 參數")
+    try:
+        content, media_type = await fetch_image_proxy_async(
+            url, static_frame=static_frame, thumb=thumb
+        )
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/web/expand_query")
+async def web_expand_query(payload: WebExpandRequest):
+    try:
+        return expand_web_query(payload.query, mode=payload.mode)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"查詢擴展失敗：{exc}") from exc
+
+
+@app.post("/api/web/rerank_grid")
+async def web_rerank_grid(payload: WebRerankGridRequest):
+    try:
+        return rerank_web_grid(
+            user_query=payload.query,
+            image_urls=payload.image_urls,
+            top_k=payload.top_k,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"網格視覺重排失敗：{exc}") from exc
+
+
+@app.post("/api/web/expand_and_rerank")
+async def web_expand_and_rerank(payload: WebExpandAndRerankRequest):
+    try:
+        exp = expand_web_query(payload.query, mode=payload.mode)
+        if payload.image_urls:
+            reranked = rerank_web_grid(
+                user_query=payload.query,
+                image_urls=payload.image_urls,
+                top_k=payload.top_k,
+            )
+            return {**exp, **reranked}
+        return exp
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"網路 AI 搜圖失敗：{exc}") from exc
+
+
+@app.get("/api/audio/search")
+async def audio_search(q: str = "", category: str = "全部", page: int = 1):
+    items = await asyncio.to_thread(search_meme_audios, q, category, page)
+    return {"query": q, "category": category, "page": page, "results": items}
+
+
+@app.post("/api/knowledge/ingest_url")
+async def knowledge_ingest_url(payload: KnowledgeIngestRequest):
+    try:
+        return await ingest_reference_url(
+            payload.url,
+            google_retriever,
+            user_id=payload.user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"知識蒸餾失敗：{exc}") from exc
+
+
+@app.post("/api/distill-media", status_code=202)
+async def distill_media_endpoint(request: Request, background_tasks: BackgroundTasks):
+    """非同步存圖自動看圖標註端點（支援 JSON base64 與 multipart/form-data），立即回傳 202 Accepted。"""
+    content_type = (request.headers.get("content-type") or "").lower()
+    media_id = ""
+    mime_type = "image/png"
+    user_hint = ""
+    raw_bytes = b""
+
+    if "application/json" in content_type:
+        body = await request.json()
+        media_id = str(body.get("media_id") or "").strip()
+        mime_type = str(body.get("mime_type") or "image/png").strip()
+        user_hint = str(body.get("user_hint") or "").strip()
+        b64_str = str(body.get("image_base64") or "").strip()
+        if "," in b64_str and b64_str.startswith("data:"):
+            b64_str = b64_str.split(",", 1)[1]
+        if b64_str:
+            raw_bytes = base64.b64decode(b64_str)
+    else:
+        form = await request.form()
+        media_id = str(form.get("media_id") or "").strip()
+        mime_type = str(form.get("mime_type") or "image/png").strip()
+        user_hint = str(form.get("user_hint") or "").strip()
+        upload_file = form.get("file")
+        if upload_file is not None and hasattr(upload_file, "read"):
+            raw_bytes = await upload_file.read()
+            if hasattr(upload_file, "content_type") and upload_file.content_type:
+                mime_type = str(upload_file.content_type)
+        elif form.get("image_base64"):
+            b64_str = str(form.get("image_base64") or "").strip()
+            if "," in b64_str and b64_str.startswith("data:"):
+                b64_str = b64_str.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64_str)
+
+    if not media_id or not raw_bytes:
+        raise HTTPException(status_code=400, detail="缺少 media_id 或圖片位元組資料")
+
+    background_tasks.add_task(
+        distill_media_bytes_to_kb,
+        media_id,
+        raw_bytes,
+        mime_type,
+        user_hint,
+    )
+    return JSONResponse(
+        status_code=202,
+        content={"status": "accepted", "media_id": media_id},
+    )
+
+
+@app.get("/api/distill-media/status")
+async def distill_media_status_endpoint(media_id: str):
+    return get_media_distill_status(media_id)
+
+
+@app.post("/api/teach-miss")
+async def teach_miss_endpoint(request: Request, background_tasks: BackgroundTasks):
+    """搜尋失敗補圖學習（Search-Miss Teach-Back）：純記憶體接收圖片或網址，立即寫入高權重人工錨點與訓練集，並在背景觸發 Gemini 視覺補全。"""
+    from urllib.parse import quote_plus
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    failed_query = ""
+    image_url = ""
+    mime_type = "image/png"
+    category = ""
+    raw_bytes = b""
+
+    if "application/json" in content_type:
+        body = await request.json()
+        failed_query = str(body.get("failed_query") or "").strip()
+        image_url = str(body.get("image_url") or "").strip()
+        mime_type = str(body.get("mime_type") or "image/png").strip()
+        category = str(body.get("category") or "").strip()
+        b64_str = str(body.get("image_base64") or "").strip()
+        if "," in b64_str and b64_str.startswith("data:"):
+            b64_str = b64_str.split(",", 1)[1]
+        if b64_str:
+            raw_bytes = base64.b64decode(b64_str)
+    else:
+        form = await request.form()
+        failed_query = str(form.get("failed_query") or "").strip()
+        image_url = str(form.get("image_url") or "").strip()
+        mime_type = str(form.get("mime_type") or "image/png").strip()
+        category = str(form.get("category") or "").strip()
+        upload_file = form.get("file")
+        if upload_file is not None and hasattr(upload_file, "read"):
+            raw_bytes = await upload_file.read()
+            if hasattr(upload_file, "content_type") and upload_file.content_type:
+                mime_type = str(upload_file.content_type)
+        elif form.get("image_base64"):
+            b64_str = str(form.get("image_base64") or "").strip()
+            if "," in b64_str and b64_str.startswith("data:"):
+                b64_str = b64_str.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64_str)
+
+    if not failed_query:
+        raise HTTPException(status_code=400, detail="缺少必填欄位 failed_query")
+    if not raw_bytes and not image_url:
+        raise HTTPException(status_code=400, detail="請提供圖片資料（image_base64 / file）或 image_url")
+
+    # 若僅提供 image_url，於純記憶體中抓取圖片位元組供正式媒體庫與 Gemini 視覺補全使用
+    if not raw_bytes and image_url:
+        if not image_url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="image_url 必須為 http:// 或 https:// 網址")
+        try:
+            async with httpx.AsyncClient(verify=False, follow_redirects=True, timeout=10.0) as client:
+                resp = await client.get(
+                    image_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                )
+                if resp.status_code != 200 or not resp.content:
+                    raise HTTPException(status_code=400, detail=f"無法下載圖片網址 (HTTP {resp.status_code})")
+                raw_bytes = resp.content
+                ct_header = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ct_header.startswith("image/"):
+                    mime_type = ct_header
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"抓取 image_url 失敗：{exc}") from exc
+
+    mime_lower = mime_type.lower()
+    ext_map = {
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+    }
+    ext = ext_map.get(mime_lower, ".png")
+    if raw_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        ext = ".gif"
+        mime_type = "image/gif"
+    elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        ext = ".webp"
+        mime_type = "image/webp"
+
+    is_animated = ext in (".gif", ".webp") and (
+        ext == ".gif" or b"ANIM" in raw_bytes[:128]
+    )
+
+    media_id = f"miss_{uuid.uuid4().hex[:12]}"
+    submitter_id = (
+        request.headers.get("x-client-id")
+        or (request.client.host if request.client else "")
+        or "anonymous"
+    ).strip()
+
+    # 不將未審核的補圖永久寫入本地 STORAGE_DIR，全程純記憶體處理並送入待審核佇列
+    queue_res = await asyncio.to_thread(
+        submit_teach_miss_candidate,
+        media_id=media_id,
+        failed_query=failed_query,
+        image_bytes=raw_bytes,
+        mime_type=mime_type,
+        image_url=image_url,
+        category=category,
+        submitter_id=submitter_id,
+        is_animated=is_animated,
+    )
+
+    if queue_res.get("promoted"):
+        _WEB_SEARCH_CACHE.clear()
+
+    # 背景啟動 Gemini 合規檢查與視覺補全（達共識門檻 >=3 時自動升級進入全域知識庫與訓練集）
+    background_tasks.add_task(
+        process_teach_miss_gating_in_background,
+        queue_res["entry_key"],
+        media_id,
+        raw_bytes,
+        mime_type,
+        failed_query,
+    )
+
+    return {
+        "status": "ok",
+        "media_id": media_id,
+        "failed_query": failed_query,
+        "url": image_url,
+        "full_url": image_url,
+        "is_animated": is_animated,
+        "queue": queue_res,
+    }
+
+
+@app.get("/api/teach-miss/queue")
+async def teach_miss_queue_endpoint(status: str = "pending"):
+    items = await asyncio.to_thread(get_teach_miss_queue, status)
+    return {"count": len(items), "items": items}
+
+
+@app.post("/api/teach-miss/approve")
+async def teach_miss_approve_endpoint(request: Request):
+    body = await request.json()
+    entry_key = str(body.get("entry_key") or "").strip()
+    approve = bool(body.get("approve", True))
+    if not entry_key:
+        raise HTTPException(status_code=400, detail="缺少 entry_key")
+    try:
+        res = await asyncio.to_thread(approve_teach_miss_entry, entry_key, approve)
+        _WEB_SEARCH_CACHE.clear()
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000, reload=False)
