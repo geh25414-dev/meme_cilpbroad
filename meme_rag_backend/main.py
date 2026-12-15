@@ -818,6 +818,8 @@ async def distill_media_endpoint(request: Request, background_tasks: BackgroundT
     media_id = ""
     mime_type = "image/png"
     user_hint = ""
+    source_type = "user_media"
+    public_url = ""
     raw_bytes = b""
 
     if "application/json" in content_type:
@@ -825,6 +827,8 @@ async def distill_media_endpoint(request: Request, background_tasks: BackgroundT
         media_id = str(body.get("media_id") or "").strip()
         mime_type = str(body.get("mime_type") or "image/png").strip()
         user_hint = str(body.get("user_hint") or "").strip()
+        source_type = str(body.get("source_type") or "user_media").strip()
+        public_url = str(body.get("public_url") or "").strip()
         b64_str = str(body.get("image_base64") or "").strip()
         if "," in b64_str and b64_str.startswith("data:"):
             b64_str = b64_str.split(",", 1)[1]
@@ -835,6 +839,8 @@ async def distill_media_endpoint(request: Request, background_tasks: BackgroundT
         media_id = str(form.get("media_id") or "").strip()
         mime_type = str(form.get("mime_type") or "image/png").strip()
         user_hint = str(form.get("user_hint") or "").strip()
+        source_type = str(form.get("source_type") or "user_media").strip()
+        public_url = str(form.get("public_url") or "").strip()
         upload_file = form.get("file")
         if upload_file is not None and hasattr(upload_file, "read"):
             raw_bytes = await upload_file.read()
@@ -855,6 +861,8 @@ async def distill_media_endpoint(request: Request, background_tasks: BackgroundT
         raw_bytes,
         mime_type,
         user_hint,
+        source_type,
+        public_url,
     )
     return JSONResponse(
         status_code=202,

@@ -179,7 +179,6 @@ def run_synth_mode(target_count: int = 320) -> None:
                     "responseSchema": SEED_BATCH_SCHEMA,
                     "temperature": 0.7,
                 },
-                api_key=api_key,
                 timeout=45,
             )
             parsed = _parse_json_response(raw)

@@ -2134,6 +2134,7 @@ String _lastGeminiError = '';
           finalBytes,
           mimeType,
           '$finalTitle ${parsedTags.join(" ")}'.trim(),
+          publicUrl: publicUrl,
         ));
       }
 
@@ -2181,6 +2182,7 @@ String _lastGeminiError = '';
         finalBytes,
         mimeType,
         '$finalTitle ${parsedTags.join(" ")}'.trim(),
+        publicUrl: savedFile.path,
       ));
     }
   }
@@ -2189,8 +2191,9 @@ String _lastGeminiError = '';
     String mediaId,
     Uint8List imageBytes,
     String mimeType,
-    String userHint,
-  ) async {
+    String userHint, {
+    String publicUrl = '',
+  }) async {
     if (mounted) {
       setState(() {
         _mediaDistillStates[mediaId] = 'pending';
@@ -2202,6 +2205,8 @@ String _lastGeminiError = '';
         'image_base64': base64Encode(imageBytes),
         'mime_type': mimeType,
         'user_hint': userHint,
+        'source_type': 'notebook',
+        if (publicUrl.isNotEmpty) 'public_url': publicUrl,
       });
 
       http.Response? resp;
@@ -2256,19 +2261,49 @@ String _lastGeminiError = '';
                       .toList() ??
                   [];
               final name = (data['canonical_name'] ?? '').toString().trim();
+              final vis = (data['visual_description'] ?? '').toString().trim();
               final parts = <String>[];
               if (name.isNotEmpty) parts.add('主題：$name');
               if (ocr.isNotEmpty) parts.add('OCR 台詞：$ocr');
               if (scenarios.isNotEmpty) {
                 parts.add('適用情境：${scenarios.join(" / ")}');
               }
+              final hiddenTagText = [name, ocr, vis, ...scenarios]
+                  .where((e) => e.isNotEmpty && e != '無')
+                  .join(' ');
               if (mounted) {
                 setState(() {
                   _mediaDistillStates[mediaId] = 'done';
                   _mediaDistillSummaries[mediaId] = parts.isNotEmpty
                       ? parts.join('\n')
                       : 'AI 已完成圖片與情境語意索引';
+                  if (hiddenTagText.isNotEmpty) {
+                    final nbIdx =
+                        _myNotebookItems.indexWhere((e) => e.id == mediaId);
+                    if (nbIdx != -1) {
+                      final old = _myNotebookItems[nbIdx];
+                      final cleaned = old.tags
+                          .where((t) => !t.startsWith('AI:'))
+                          .toList();
+                      cleaned.add('AI:$hiddenTagText');
+                      _myNotebookItems[nbIdx] = MediaItem(
+                        id: old.id,
+                        title: old.title,
+                        url: old.url,
+                        fullUrl: old.fullUrl,
+                        thumbnailUrl: old.thumbnailUrl,
+                        sourceName: old.sourceName,
+                        tags: cleaned,
+                        isLocalFile: old.isLocalFile,
+                        isAudio: old.isAudio,
+                        isAnimated: old.isAnimated,
+                      );
+                    }
+                  }
                 });
+                if (hiddenTagText.isNotEmpty) {
+                  unawaited(_saveCurrentAccountNotebook());
+                }
               }
               return;
             } else if (status == 'error') {

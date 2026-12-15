@@ -1308,6 +1308,7 @@ async def ingest_reference_url(
     user_id: str = "default",
     audio_fallback: bool = False,
     force: bool = False,
+    allow_compilation: bool = False,
 ) -> dict:
     """含 SSRF 防禦、Anti-Prompt Injection 守門、前置去重與本地 .html/.txt 支援的知識蒸餾。"""
     target_str = (url or "").strip()
@@ -1347,7 +1348,7 @@ async def ingest_reference_url(
         if is_video_url(clean_url):
             ctx = await asyncio.to_thread(extract_video_context, clean_url, audio_fallback)
             vid_title = str(ctx.get("title") or "").strip()
-            if is_compilation_video_title(vid_title):
+            if not allow_compilation and is_compilation_video_title(vid_title):
                 record_skipped_compilation(clean_url, vid_title, reason="compilation_video")
                 print(f"[SkipCompilation] 偵測為合集/盤點影片，先跳過：{vid_title} ({clean_url})")
                 return {
@@ -1888,9 +1889,13 @@ def distill_media_bytes_to_kb(
     image_bytes: bytes,
     mime_type: str = "image/png",
     user_hint: str = "",
+    source_type: str = "user_media",
+    public_url: str = "",
 ) -> dict:
-    """存圖自動看圖標註（Reverse Image Distillation）：純記憶體處理、SHA-256 去重、寫入 ChromaDB (source_type='user_media')。"""
+    """存圖自動看圖標註（Reverse Image Distillation）：純記憶體處理、SHA-256 去重、寫入 ChromaDB。"""
     clean_id = (media_id or "").strip() or str(uuid.uuid4())
+    clean_source_type = (source_type or "user_media").strip() or "user_media"
+    clean_public_url = (public_url or "").strip()
     _MEDIA_DISTILL_STATUS[clean_id] = {"status": "pending", "media_id": clean_id}
 
     try:
@@ -1903,7 +1908,7 @@ def distill_media_bytes_to_kb(
         # 1. SHA-256 雜湊去重：若已存在則直接關聯新 media_id，跳過重複呼叫 Gemini API
         try:
             existing = collection.get(
-                where={"source_type": "user_media"},
+                where={"source_type": clean_source_type},
                 include=["metadatas", "documents"],
             )
             for eid, emeta, edoc in zip(
@@ -1916,6 +1921,10 @@ def distill_media_bytes_to_kb(
                     if eid != clean_id:
                         new_meta = dict(m)
                         new_meta["media_id"] = clean_id
+                        new_meta["source_type"] = clean_source_type
+                        if clean_public_url:
+                            new_meta["public_url"] = clean_public_url
+                            new_meta["file_path"] = clean_public_url
                         vec = get_embedding(edoc or m.get("visual_description", "") or clean_id)
                         collection.upsert(
                             ids=[clean_id],
@@ -2009,7 +2018,9 @@ def distill_media_bytes_to_kb(
         meta_record = {
             "media_id": clean_id,
             "file_hash": img_hash,
-            "source_type": "user_media",
+            "source_type": clean_source_type,
+            "file_path": clean_public_url or f"user_media://{clean_id}",
+            "public_url": clean_public_url,
             "canonical_name": canonical_name,
             "ocr_text": ocr_text,
             "ocr_and_lyrics": ocr_text,
