@@ -1113,7 +1113,7 @@ String _lastGeminiError = '';
     } catch (_) {}
   }
 
-  void _showLoginDialog() {
+  void _showLoginDialog({String? initialHint}) {
     if (_currentUserAccount != null) {
       showDialog(
         context: context,
@@ -1153,7 +1153,7 @@ String _lastGeminiError = '';
     final accCtrl = TextEditingController();
     final passCtrl = TextEditingController();
     bool isRegisterMode = _registeredAccounts.isEmpty;
-    String dialogError = '';
+    String dialogError = initialHint ?? '';
 
     Future<void> submitAuth(
         StateSetter setDialogState, BuildContext ctx) async {
@@ -1709,10 +1709,7 @@ String _lastGeminiError = '';
 
   Future<void> _pasteFromClipboardToNotebook() async {
     if (_currentUserAccount == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('⚠️ 請先登入帳號再使用萬能剪貼簿收錄！')),
-      );
-      _showLoginDialog();
+      _showLoginDialog(initialHint: '⚠️ 請先登入小簿子帳號，才能使用萬能貼上收錄！');
       return;
     }
 
@@ -1762,7 +1759,18 @@ String _lastGeminiError = '';
               final head = await http
                   .head(Uri.parse(cleanUrl))
                   .timeout(const Duration(seconds: 4));
-              final ct = head.headers['content-type'] ?? '';
+              final ct = (head.headers['content-type'] ?? '').toLowerCase();
+              if (ct.contains('text/html') || ct.contains('application/xhtml')) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                        '⚠️ 此連結是一般網頁而非圖片或影片，請改用「複製圖片位址」或直接複製圖片本體'),
+                    duration: Duration(seconds: 4),
+                  ),
+                );
+                return;
+              }
               if (ct.contains('gif') ||
                   ct.contains('webp') ||
                   ct.contains('video/mp4')) {
@@ -2608,9 +2616,11 @@ String _lastGeminiError = '';
           '-NoProfile',
           '-Command',
           'Add-Type -AssemblyName System.Windows.Forms; '
+              '\$owner = New-Object System.Windows.Forms.Form; '
+              '\$owner.TopMost = \$true; '
               '\$f = New-Object System.Windows.Forms.OpenFileDialog; '
               '\$f.Filter = "圖片或動圖|*.png;*.jpg;*.jpeg;*.gif;*.webp"; '
-              'if (\$f.ShowDialog() -eq "OK") { Write-Output \$f.FileName }',
+              'if (\$f.ShowDialog(\$owner) -eq "OK") { Write-Output \$f.FileName }',
         ],
       );
       final chosenPath = result.stdout.toString().trim();
@@ -3031,26 +3041,36 @@ String _lastGeminiError = '';
       );
 
       if (_isRagConnected) {
-        final apiUri = Uri.parse('$_ragBaseUrl/api/threads/resolve')
-            .replace(queryParameters: {'url': cleanUrl});
-        final apiResp =
-            await http.get(apiUri).timeout(const Duration(seconds: 8));
-        if (apiResp.statusCode == 200) {
-          final data = jsonDecode(utf8.decode(apiResp.bodyBytes));
-          final mediaUrl = (data['media_url'] ?? '').toString();
-          final isAnim = data['is_animated'] == true;
-          if (mediaUrl.startsWith('http')) {
-            await _saveCloudUrlToNotebook(
-              mediaUrl,
-              isAnim ? 'Threads 短片動圖' : 'Threads 貼文圖片',
-              isAudio: false,
-              isAnimated: isAnim,
-            );
-            return;
+        try {
+          final apiUri = Uri.parse('$_ragBaseUrl/api/threads/resolve')
+              .replace(queryParameters: {'url': cleanUrl});
+          final apiResp =
+              await http.get(apiUri).timeout(const Duration(seconds: 8));
+          if (apiResp.statusCode == 200) {
+            final data = jsonDecode(utf8.decode(apiResp.bodyBytes));
+            final mediaUrl = (data['media_url'] ?? '').toString();
+            final isAnim = data['is_animated'] == true;
+            if (mediaUrl.startsWith('http')) {
+              await _saveCloudUrlToNotebook(
+                mediaUrl,
+                isAnim ? 'Threads 短片動圖' : 'Threads 貼文圖片',
+                isAudio: false,
+                isAnimated: isAnim,
+              );
+              return;
+            }
+          } else if (apiResp.statusCode == 400) {
+            final errData = jsonDecode(utf8.decode(apiResp.bodyBytes));
+            final detail = (errData['detail'] ?? '').toString();
+            if (detail.contains('30 秒') || detail.contains('假佔位')) {
+              throw Exception(detail);
+            }
           }
-        } else {
-          final errData = jsonDecode(utf8.decode(apiResp.bodyBytes));
-          throw Exception(errData['detail'] ?? 'Threads 解析失敗');
+        } catch (e) {
+          if (e.toString().contains('30 秒') || e.toString().contains('假佔位')) {
+            rethrow;
+          }
+          // 若後端暫時無回應則自動退回本機安全解析
         }
       }
 
@@ -3070,13 +3090,25 @@ String _lastGeminiError = '';
       extractedVideoUrl = ogVid?.group(1)?.replaceAll('&amp;', '&');
 
       if (extractedVideoUrl != null && extractedVideoUrl.startsWith('http')) {
-        await _saveCloudUrlToNotebook(
-          extractedVideoUrl,
-          'Threads 動圖本體',
-          isAudio: false,
-          isAnimated: true,
-        );
-        return;
+        bool isLikelyDummy = false;
+        try {
+          final head = await http
+              .head(Uri.parse(extractedVideoUrl))
+              .timeout(const Duration(seconds: 4));
+          final len = int.tryParse(head.headers['content-length'] ?? '') ?? 0;
+          if (len > 15 * 1024 * 1024) {
+            isLikelyDummy = true;
+          }
+        } catch (_) {}
+        if (!isLikelyDummy) {
+          await _saveCloudUrlToNotebook(
+            extractedVideoUrl,
+            'Threads 動圖本體',
+            isAudio: false,
+            isAnimated: true,
+          );
+          return;
+        }
       }
 
       final Set<String> validPostUrls = {};
@@ -3533,7 +3565,10 @@ String _lastGeminiError = '';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-              '✅ 已複製【${targetFile.uri.pathSegments.last}】！去 Discord / IG / FB 按 Ctrl+V 即可（傳 LINE 請直接按住卡片拖過去）'),
+            item.isAudio
+                ? '✅ 已複製 MP3 音檔！請至 Discord 按 Ctrl+V 貼上（LINE / IG / Messenger 請改點青色 🎞️ 轉成有聲 MP4）'
+                : '✅ 已複製【${targetFile.uri.pathSegments.last}】！去 Discord / IG / FB 按 Ctrl+V 即可（傳 LINE 請直接按住卡片拖過去）',
+          ),
           behavior: SnackBarBehavior.floating,
           duration: const Duration(seconds: 3),
         ),
@@ -3557,6 +3592,14 @@ String _lastGeminiError = '';
       return;
     }
     setState(() => _isProcessing = true);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('⏳ 正在合成有聲 MP4 短片，請稍候...'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    }
     try {
       final clipboard = SystemClipboard.instance;
       if (clipboard == null) throw Exception('此裝置不支援系統剪貼簿');
@@ -3578,7 +3621,7 @@ String _lastGeminiError = '';
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode(payload),
           )
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 20));
       if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) {
         throw Exception('MP4 合成失敗 (${resp.statusCode})');
       }
@@ -3801,10 +3844,15 @@ String _lastGeminiError = '';
                           ),
                         )
                       else if (quickHits.isEmpty)
-                        const SizedBox(
+                        SizedBox(
                           height: 140,
                           child: Center(
-                            child: Text('未偵測到對話文字，請上方輸入關鍵字或選擇情緒立場'),
+                            child: Text(
+                              ocrController.text.trim().isEmpty
+                                  ? '未偵測到對話文字，請上方輸入關鍵字或選擇情緒立場'
+                                  : '找不到符合「${ocrController.text.trim()}」的梗圖，請試著縮短關鍵字或切換立場',
+                              textAlign: TextAlign.center,
+                            ),
                           ),
                         )
                       else
@@ -3940,6 +3988,47 @@ String _lastGeminiError = '';
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setLocalState) {
+            Future<void> startSlicing() async {
+              final u = urlCtrl.text.trim();
+              if (u.isEmpty || running) return;
+              setLocalState(() {
+                running = true;
+                statusMsg = '';
+              });
+              try {
+                final resp = await http
+                    .post(
+                      Uri.parse('$_ragBaseUrl/api/distill-video-gif'),
+                      headers: {'Content-Type': 'application/json'},
+                      body: jsonEncode({
+                        'video_url': u,
+                        'max_clips': 4,
+                        'clip_duration': 2.0,
+                      }),
+                    )
+                    .timeout(const Duration(seconds: 90));
+                if (resp.statusCode == 200) {
+                  final data = jsonDecode(resp.body) as Map<String, dynamic>;
+                  final count = data['clips_count'] ?? 0;
+                  final title = data['video_title'] ?? '';
+                  setLocalState(() {
+                    running = false;
+                    statusMsg = '✅ 已從《$title》切出 $count 張字幕循環 GIF 並寫入知識庫！';
+                  });
+                } else {
+                  setLocalState(() {
+                    running = false;
+                    statusMsg = '❌ 失敗 (${resp.statusCode})：${resp.body}';
+                  });
+                }
+              } catch (e) {
+                setLocalState(() {
+                  running = false;
+                  statusMsg = '❌ 錯誤：$e';
+                });
+              }
+            }
+
             return AlertDialog(
               title: const Row(
                 children: [
@@ -3957,8 +4046,10 @@ String _lastGeminiError = '';
                   children: [
                     TextField(
                       controller: urlCtrl,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => startSlicing(),
                       decoration: const InputDecoration(
-                        labelText: '貼上 YouTube / Shorts / B站影片網址',
+                        labelText: '貼上 YouTube / Shorts / B站影片網址（按 Enter 開始）',
                         hintText: 'https://www.youtube.com/shorts/...',
                         border: OutlineInputBorder(),
                         isDense: true,
@@ -3991,54 +4082,7 @@ String _lastGeminiError = '';
                 ElevatedButton.icon(
                   icon: const Icon(Icons.auto_awesome, size: 16),
                   label: const Text('開始切片並入庫'),
-                  onPressed: running
-                      ? null
-                      : () async {
-                          final u = urlCtrl.text.trim();
-                          if (u.isEmpty) return;
-                          setLocalState(() {
-                            running = true;
-                            statusMsg = '';
-                          });
-                          try {
-                            final resp = await http
-                                .post(
-                                  Uri.parse(
-                                      '$_ragBaseUrl/api/distill-video-gif'),
-                                  headers: {
-                                    'Content-Type': 'application/json'
-                                  },
-                                  body: jsonEncode({
-                                    'video_url': u,
-                                    'max_clips': 4,
-                                    'clip_duration': 2.0,
-                                  }),
-                                )
-                                .timeout(const Duration(seconds: 90));
-                            if (resp.statusCode == 200) {
-                              final data = jsonDecode(resp.body)
-                                  as Map<String, dynamic>;
-                              final count = data['clips_count'] ?? 0;
-                              final title = data['video_title'] ?? '';
-                              setLocalState(() {
-                                running = false;
-                                statusMsg =
-                                    '✅ 已從《$title》切出 $count 張字幕循環 GIF 並寫入知識庫！';
-                              });
-                            } else {
-                              setLocalState(() {
-                                running = false;
-                                statusMsg =
-                                    '❌ 失敗 (${resp.statusCode})：${resp.body}';
-                              });
-                            }
-                          } catch (e) {
-                            setLocalState(() {
-                              running = false;
-                              statusMsg = '❌ 錯誤：$e';
-                            });
-                          }
-                        },
+                  onPressed: running ? null : startSlicing,
                 ),
               ],
             );
@@ -5778,6 +5822,23 @@ String _lastGeminiError = '';
 
   Future<void> _showHealthDiagnosticsDialog() async {
     await _checkMemeRagHealth();
+    bool? deepWebOk;
+    bool? deepSoundsOk;
+    if (_isRagConnected) {
+      try {
+        final deepResp = await http
+            .get(Uri.parse('$_ragBaseUrl/api/health?deep=1'))
+            .timeout(const Duration(seconds: 5));
+        if (deepResp.statusCode == 200) {
+          final d = jsonDecode(utf8.decode(deepResp.bodyBytes));
+          deepWebOk = d['web_image_ok'] == true;
+          deepSoundsOk = d['sounds_ok'] == true;
+        }
+      } catch (_) {
+        deepWebOk = false;
+        deepSoundsOk = false;
+      }
+    }
     if (!mounted) return;
     await showDialog<void>(
       context: context,
@@ -5810,14 +5871,22 @@ String _lastGeminiError = '';
               const SizedBox(height: 8),
               _buildHealthRow(
                 '線上搜圖通道',
-                _isRagConnected ? 'Google / Bing / Chinese-CLIP 就緒' : '待機中',
-                _isRagConnected,
+                !_isRagConnected
+                    ? '待機中'
+                    : (deepWebOk == true
+                        ? 'Google / Bing 外網實測暢通'
+                        : '後端無法連上外部搜圖網站'),
+                _isRagConnected && deepWebOk == true,
               ),
               const SizedBox(height: 8),
               _buildHealthRow(
                 '線上音效通道 (Myinstants)',
-                _isRagConnected ? '/api/sounds/search + MP4 轉碼就緒' : '備援模式',
-                _isRagConnected,
+                !_isRagConnected
+                    ? '備援模式'
+                    : (deepSoundsOk == true
+                        ? 'Myinstants 外網實測暢通 + MP4 轉碼就緒'
+                        : 'Myinstants 無法連線或被阻擋'),
+                _isRagConnected && deepSoundsOk == true,
               ),
             ],
           ),
@@ -5943,7 +6012,11 @@ String _lastGeminiError = '';
                   return;
                 }
                 if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
-                  raw = 'https://$raw';
+                  final isLocalAddr = raw.startsWith('127.0.0.1') ||
+                      raw.startsWith('localhost') ||
+                      raw.startsWith('192.168.') ||
+                      raw.startsWith('10.');
+                  raw = '${isLocalAddr ? 'http' : 'https'}://$raw';
                   ragUrlCtrl.text = raw;
                 }
                 final parsed = Uri.tryParse(raw);
@@ -5996,10 +6069,11 @@ String _lastGeminiError = '';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              newGiphy.isNotEmpty
-                  ? '✅ 已儲存並啟用 GIPHY 高速 GIF 檢索通道！'
-                  : '✅ 已儲存設定（未填 GIPHY Key 時自動略過該通道）',
+              _isRagConnected
+                  ? '✅ 已儲存並成功連線：$newRagUrl${newGiphy.isNotEmpty ? "（已啟用 GIPHY）" : ""}'
+                  : '⚠️ 設定已儲存，但目前無法連線至 $newRagUrl（請檢查網址或主機是否已啟動）',
             ),
+            duration: const Duration(seconds: 4),
           ),
         );
       }

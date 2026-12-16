@@ -270,9 +270,24 @@ os.makedirs(STORAGE_DIR, exist_ok=True)
 
 @app.get("/")
 @app.get("/api/health")
-async def health_check():
+async def health_check(deep: bool = False):
     status = get_status_info()
     status["giphy_configured"] = bool(_get_giphy_api_key())
+    if deep:
+        async def _probe(url: str) -> bool:
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=3.5) as client:
+                    r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+                    return r.status_code < 400
+            except Exception:
+                return False
+
+        web_ok, sounds_ok = await asyncio.gather(
+            _probe("https://www.google.com/generate_204"),
+            _probe("https://www.myinstants.com/en/index/tw/"),
+        )
+        status["web_image_ok"] = web_ok
+        status["sounds_ok"] = sounds_ok
     return status
 
 
