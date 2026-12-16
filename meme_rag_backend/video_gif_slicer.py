@@ -279,81 +279,52 @@ def synthesize_audio_mp4_bytes(
     cover_bytes: bytes | None = None,
     max_duration: int = 15,
 ) -> bytes:
-    """0.3~0.6 秒內將音效 + 封面圖（或黑底迷因標題圖）合成極小體積 H.264/AAC MP4，支援 LINE/IG/Messenger 貼上播放。"""
+    """純記憶體 pipe:0 -> pipe:1 合成極小體積 H.264/AAC MP4（零暫存檔），支援 LINE/IG/Messenger 播放。"""
     if not audio_bytes:
         raise ValueError("音訊位元組為空")
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-
-    with tempfile.TemporaryDirectory(prefix="memerag_a2mp4_") as tmp_dir:
-        audio_path = os.path.join(tmp_dir, "input_audio.mp3")
-        cover_path = os.path.join(tmp_dir, "cover.png")
-        out_path = os.path.join(tmp_dir, "output.mp4")
-
-        with open(audio_path, "wb") as f:
-            f.write(audio_bytes)
-
-        cover_img: Image.Image | None = None
-        if cover_bytes:
-            try:
-                cover_img = Image.open(io.BytesIO(cover_bytes)).convert("RGB").resize((480, 270))
-            except Exception:
-                cover_img = None
-
-        if cover_img is None:
-            cover_img = Image.new("RGB", (480, 270), color=(24, 24, 27))
-            draw = ImageDraw.Draw(cover_img)
-            font = _load_cjk_font(size=24)
-            # 裝飾簡易聲波條
-            bars = [18, 42, 68, 35, 80, 52, 90, 44, 72, 30, 58, 24]
-            for i, bh in enumerate(bars):
-                x = 96 + i * 24
-                y0 = 105 - bh // 2
-                y1 = 105 + bh // 2
-                draw.rounded_rectangle([x, y0, x + 12, y1], radius=4, fill=(34, 211, 238))
-            clean_title = (title or "迷因音效").strip()[:22]
-            bbox = draw.textbbox((0, 0), clean_title, font=font)
-            tw = bbox[2] - bbox[0]
-            tx = max(12, (480 - tw) // 2)
-            draw.text((tx, 185), clean_title, font=font, fill=(244, 244, 245))
-
-        cover_img.save(cover_path, format="PNG")
-
-        cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            cover_path,
-            "-i",
-            audio_path,
-            "-t",
-            str(max(1, min(int(max_duration), 15))),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "28",
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            "12",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "96k",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            out_path,
-        ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-        if proc.returncode != 0 or not os.path.isfile(out_path):
-            err_msg = proc.stderr.decode("utf-8", errors="ignore")[-300:]
-            raise RuntimeError(f"MP4 合成失敗：{err_msg}")
-        with open(out_path, "rb") as f:
-            return f.read()
+    dur = max(1, min(int(max_duration), 15))
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x18181B:s=480x270:r=12",
+        "-i",
+        "pipe:0",
+        "-t",
+        str(dur),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "28",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-shortest",
+        "-f",
+        "mp4",
+        "-movflags",
+        "frag_keyframe+empty_moov",
+        "pipe:1",
+    ]
+    proc = subprocess.run(
+        cmd,
+        input=audio_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=15,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        err_msg = proc.stderr.decode("utf-8", errors="ignore")[-300:]
+        raise RuntimeError(f"MP4 合成失敗：{err_msg}")
+    return proc.stdout
 
 
 def slice_video_url_to_gifs(

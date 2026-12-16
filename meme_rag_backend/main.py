@@ -919,78 +919,56 @@ async def audio_search(q: str = "", category: str = "全部", page: int = 1):
     return {"query": q, "category": category, "page": page, "results": items}
 
 
-@app.get("/api/sounds/search")
-async def sounds_search(q: str = "", category: str = "全部", page: int = 1):
-    """非同步即時搜尋 Myinstants 公開音效庫，回傳前 15 筆含 mp3_url 的結果（8 秒超時保護）。"""
-    from urllib.parse import quote
-    from bs4 import BeautifulSoup
-
-    cat_map = {
-        "全部": "",
-        "經典BGM": "bgm",
-        "綜藝音效": "cartoon",
-        "戲劇震驚": "dramatic",
-        "動漫遊戲": "anime",
-    }
-    q_clean = (q or "").strip() or cat_map.get(category, "")
-    if q_clean:
-        target_url = f"https://www.myinstants.com/search/?name={quote(q_clean)}&page={max(1, page)}"
-    else:
-        target_url = f"https://www.myinstants.com/en/index/tw/?page={max(1, page)}"
-
-    headers = {
+def _build_audio_headers(target_url: str) -> dict[str, str]:
+    low = (target_url or "").lower()
+    referer = "https://www.myinstants.com/"
+    if "101soundboards" in low:
+        referer = "https://www.101soundboards.com/"
+    elif "bilibili" in low or "bilivideo" in low or "hdslb" in low:
+        referer = "https://www.bilibili.com/"
+    elif "voicy" in low:
+        referer = "https://www.voicy.network/"
+    return {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+        "Referer": referer,
+        "Accept": "*/*",
     }
+
+
+@app.get("/api/sounds/search")
+async def sounds_search(q: str = "", category: str = "全部", page: int = 1):
+    """多來源並發聚合搜尋迷因音效（Myinstants / 101Sound / Voicy / Bilibili / Freesound）。"""
+    from audio_retriever import search_multi_source_audios
+
+    results = await search_multi_source_audios(q=q, category=category, page=page, limit=25)
+    return {"query": q, "category": category, "count": len(results), "results": results}
+
+
+@app.get("/api/audio/proxy")
+async def audio_proxy(url: str):
+    """純記憶體音訊代理串流（帶上正確 Referer 與 User-Agent 繞過防盜鏈，零硬碟暫存）。"""
+    clean_url = (url or "").strip()
+    if not clean_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="無效的音訊網址")
     try:
-        async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=8.0) as client:
-            resp = await client.get(target_url)
-            if resp.status_code != 200:
-                return {"query": q, "count": 0, "results": [], "error": f"Myinstants 回傳 HTTP {resp.status_code}"}
-            html = resp.text
+        async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+            r = await client.get(clean_url, headers=_build_audio_headers(clean_url))
+            if r.status_code != 200 or not r.content:
+                raise HTTPException(status_code=502, detail=f"音訊代理下載失敗 (HTTP {r.status_code})")
+            ct = r.headers.get("content-type") or "audio/mpeg"
+            return Response(content=r.content, media_type=ct)
+    except HTTPException:
+        raise
     except Exception as exc:
-        return {"query": q, "count": 0, "results": [], "error": f"Myinstants 連線超時或失敗：{exc}"}
-
-    soup = BeautifulSoup(html, "html.parser")
-    results: list[dict] = []
-    seen: set[str] = set()
-    for block in soup.select(".instant"):
-        link_el = block.select_one(".instant-link")
-        btn_el = block.select_one("button.small-button")
-        if not link_el or not btn_el:
-            continue
-        onclick = str(btn_el.get("onclick") or "")
-        m = re.search(r"play\('([^']+\.(?:mp3|wav))'", onclick, re.IGNORECASE)
-        if not m:
-            continue
-        sound_path = m.group(1).strip()
-        mp3_url = sound_path if sound_path.startswith("http") else f"https://www.myinstants.com{sound_path}"
-        if mp3_url in seen:
-            continue
-        seen.add(mp3_url)
-        title = link_el.get_text(strip=True) or "迷因音效"
-        results.append(
-            {
-                "id": f"mi_{hashlib.md5(mp3_url.encode('utf-8')).hexdigest()[:12]}",
-                "title": title,
-                "mp3_url": mp3_url,
-                "url": mp3_url,
-                "source": "myinstants",
-                "sourceName": "Myinstants 線上音效庫" if q_clean else "Myinstants 台灣熱門",
-            }
-        )
-        if len(results) >= 15:
-            break
-
-    return {"query": q, "count": len(results), "results": results}
+        raise HTTPException(status_code=504, detail=f"音訊代理超時：{exc}") from exc
 
 
 @app.post("/api/sounds/to-mp4")
 async def sound_to_mp4(request: Request):
-    """將 MP3/WAV 音效極速合成為小體積 H.264/AAC MP4，支援貼上 LINE / IG / Messenger 播放。"""
+    """純記憶體 pipe 將音效合成為小體積 H.264/AAC MP4，支援貼上 LINE / IG / Messenger 播放。"""
     body = await request.json()
     audio_url = str(body.get("audio_url") or body.get("url") or "").strip()
     audio_b64 = str(body.get("audio_base64") or "").strip()
@@ -1005,11 +983,8 @@ async def sound_to_mp4(request: Request):
             raise HTTPException(status_code=400, detail=f"audio_base64 解碼失敗：{exc}") from exc
     elif audio_url.startswith(("http://", "https://")):
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as client:
-                r = await client.get(
-                    audio_url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                )
+            async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+                r = await client.get(audio_url, headers=_build_audio_headers(audio_url))
                 if r.status_code != 200 or not r.content:
                     raise HTTPException(status_code=502, detail=f"下載音訊失敗 (HTTP {r.status_code})")
                 audio_bytes = r.content

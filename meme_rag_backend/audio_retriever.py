@@ -1,0 +1,367 @@
+"""多來源並發聚合迷因音效引擎（Multi-Source Meme Audio Aggregator）：
+並發查詢 Myinstants、101 Soundboards、Voicy、Bilibili（中文自動觸發）與 Freesound（選用），
+各來源獨立 5 秒超時隔離、標題相似度去重、優先排序 1~8 秒短音效，全程純記憶體處理。
+"""
+import asyncio
+import difflib
+import hashlib
+import json
+import os
+import re
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+import yt_dlp
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+SOURCE_DISPLAY_NAMES = {
+    "myinstants": "Myinstants",
+    "101soundboards": "101Sound",
+    "voicy": "Voicy",
+    "bilibili": "B站原聲",
+    "freesound": "Freesound",
+}
+
+
+def _make_id(source: str, url: str) -> str:
+    prefix = source[:4] if source else "snd"
+    return f"{prefix}_{hashlib.md5(url.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _normalize_title(title: str) -> str:
+    return re.sub(r"[\W_]+", "", (title or "").lower())
+
+
+def _is_similar_title(a: str, b: str) -> bool:
+    na, nb = _normalize_title(a), _normalize_title(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.85
+
+
+async def _fetch_myinstants(query: str, page: int = 1) -> list[dict[str, Any]]:
+    if query:
+        url = f"https://www.myinstants.com/search/?name={quote(query)}&page={max(1, page)}"
+    else:
+        url = f"https://www.myinstants.com/en/index/tw/?page={max(1, page)}"
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"}
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=5.0) as client:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            return []
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+    items: list[dict[str, Any]] = []
+    for block in soup.select(".instant"):
+        link_el = block.select_one(".instant-link")
+        btn_el = block.select_one("button.small-button")
+        if not link_el or not btn_el:
+            continue
+        onclick = str(btn_el.get("onclick") or "")
+        m = re.search(r"play\('([^']+\.(?:mp3|wav))'", onclick, re.IGNORECASE)
+        if not m:
+            continue
+        p = m.group(1).strip()
+        mp3_url = p if p.startswith("http") else f"https://www.myinstants.com{p}"
+        title = link_el.get_text(strip=True) or "迷因音效"
+        items.append(
+            {
+                "id": _make_id("myinstants", mp3_url),
+                "title": title,
+                "mp3_url": mp3_url,
+                "url": mp3_url,
+                "source": "myinstants",
+                "sourceName": SOURCE_DISPLAY_NAMES["myinstants"],
+                "duration": 3.0,
+            }
+        )
+        if len(items) >= 10:
+            break
+    return items
+
+
+async def _fetch_101soundboards(query: str) -> list[dict[str, Any]]:
+    if not query:
+        return []
+    url = f"https://www.101soundboards.com/search/{quote(query)}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=5.0) as client:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            return []
+        html = resp.text
+
+    soup = BeautifulSoup(html, "html.parser")
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # 1. 解析 data-sound-url / mp3 連結與標題
+    for el in soup.select("[data-sound-url], [data-url], audio source[src], a[href$='.mp3']"):
+        raw_url = (
+            el.get("data-sound-url")
+            or el.get("data-url")
+            or el.get("src")
+            or el.get("href")
+            or ""
+        )
+        raw_url = str(raw_url).strip()
+        if not raw_url or ".mp3" not in raw_url.lower():
+            continue
+        mp3_url = raw_url if raw_url.startswith("http") else f"https://www.101soundboards.com{raw_url}"
+        if mp3_url in seen:
+            continue
+        seen.add(mp3_url)
+        title = (
+            el.get("title")
+            or el.get("data-title")
+            or el.get_text(strip=True)
+            or os.path.basename(mp3_url).replace(".mp3", "").replace("-", " ")
+        )
+        items.append(
+            {
+                "id": _make_id("101soundboards", mp3_url),
+                "title": str(title).strip()[:60] or "101Sound Clip",
+                "mp3_url": mp3_url,
+                "url": mp3_url,
+                "source": "101soundboards",
+                "sourceName": SOURCE_DISPLAY_NAMES["101soundboards"],
+                "duration": 3.5,
+            }
+        )
+        if len(items) >= 10:
+            return items
+
+    # 2. 備援：從內嵌 JSON / JS 抽出 .mp3 直連
+    for m in re.finditer(r'(https?://[^"\'\s<>]+?\.mp3(?:\?[^"\'\s<>]*)?)', html, re.IGNORECASE):
+        mp3_url = m.group(1).replace(r"\/", "/")
+        if mp3_url in seen:
+            continue
+        seen.add(mp3_url)
+        slug = os.path.basename(mp3_url.split("?")[0]).replace(".mp3", "").replace("-", " ").replace("_", " ")
+        items.append(
+            {
+                "id": _make_id("101soundboards", mp3_url),
+                "title": slug[:60] or "101Sound Clip",
+                "mp3_url": mp3_url,
+                "url": mp3_url,
+                "source": "101soundboards",
+                "sourceName": SOURCE_DISPLAY_NAMES["101soundboards"],
+                "duration": 3.5,
+            }
+        )
+        if len(items) >= 10:
+            break
+    return items
+
+
+def _walk_voicy_next_data(node: Any, out: list[dict[str, Any]], seen: set[str]) -> None:
+    if len(out) >= 10:
+        return
+    if isinstance(node, dict):
+        mp3 = (
+            node.get("audioUrl")
+            or node.get("soundUrl")
+            or node.get("mp3Url")
+            or node.get("url")
+            or ""
+        )
+        mp3_str = str(mp3).strip()
+        if mp3_str.startswith("http") and (".mp3" in mp3_str.lower() or "voicy" in mp3_str.lower()):
+            if mp3_str not in seen:
+                seen.add(mp3_str)
+                title = str(node.get("title") or node.get("name") or "Voicy Clip").strip()
+                dur = float(node.get("duration") or 3.5)
+                out.append(
+                    {
+                        "id": _make_id("voicy", mp3_str),
+                        "title": title[:60],
+                        "mp3_url": mp3_str,
+                        "url": mp3_str,
+                        "source": "voicy",
+                        "sourceName": SOURCE_DISPLAY_NAMES["voicy"],
+                        "duration": dur,
+                    }
+                )
+        for v in node.values():
+            _walk_voicy_next_data(v, out, seen)
+    elif isinstance(node, list):
+        for x in node:
+            _walk_voicy_next_data(x, out, seen)
+
+
+async def _fetch_voicy(query: str) -> list[dict[str, Any]]:
+    if not query:
+        return []
+    url = f"https://www.voicy.network/search/{quote(query)}-sound-clips"
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=5.0) as client:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            return []
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+    next_script = soup.select_one("script#__NEXT_DATA__")
+    if not next_script or not next_script.string:
+        return []
+    try:
+        data = json.loads(next_script.string)
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    _walk_voicy_next_data(data, out, set())
+    return out[:10]
+
+
+def _sync_fetch_bilibili_short_audios(query: str) -> list[dict[str, Any]]:
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": False,
+        "format": "bestaudio/best",
+        "socket_timeout": 4,
+    }
+    items: list[dict[str, Any]] = []
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"bilisearch8:{query}", download=False)
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        dur = float(entry.get("duration") or 0.0)
+        if dur <= 0 or dur > 15.0:
+            continue
+        stream_url = str(entry.get("url") or "").strip()
+        if not stream_url.startswith("http"):
+            # 嘗試從 requested_formats / formats 找音訊流
+            for fmt in entry.get("formats") or []:
+                if isinstance(fmt, dict) and fmt.get("acodec") != "none" and str(fmt.get("url") or "").startswith("http"):
+                    stream_url = str(fmt["url"])
+                    break
+        if not stream_url.startswith("http"):
+            continue
+        title = str(entry.get("title") or "B站迷因原聲").strip()
+        items.append(
+            {
+                "id": _make_id("bilibili", stream_url),
+                "title": title[:60],
+                "mp3_url": stream_url,
+                "url": stream_url,
+                "source": "bilibili",
+                "sourceName": SOURCE_DISPLAY_NAMES["bilibili"],
+                "duration": dur,
+            }
+        )
+    return items
+
+
+async def _fetch_bilibili_cjk(query: str) -> list[dict[str, Any]]:
+    if not query or not re.search(r"[\u4e00-\u9fff]", query):
+        return []
+    return await asyncio.to_thread(_sync_fetch_bilibili_short_audios, query)
+
+
+async def _fetch_freesound(query: str) -> list[dict[str, Any]]:
+    api_key = os.environ.get("FREESOUND_API_KEY", "").strip()
+    if not api_key or not query:
+        return []
+    url = (
+        f"https://freesound.org/apiv2/search/text/"
+        f"?query={quote(query)}&filter=duration:[0%20TO%205]&fields=id,name,previews,duration"
+    )
+    headers = {"Authorization": f"Token {api_key}", "User-Agent": USER_AGENT}
+    async with httpx.AsyncClient(headers=headers, timeout=5.0) as client:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+
+    items: list[dict[str, Any]] = []
+    for r in data.get("results") or []:
+        previews = r.get("previews") or {}
+        mp3_url = str(previews.get("preview-hq-mp3") or previews.get("preview-lq-mp3") or "").strip()
+        if not mp3_url.startswith("http"):
+            continue
+        items.append(
+            {
+                "id": _make_id("freesound", mp3_url),
+                "title": str(r.get("name") or "Freesound Clip")[:60],
+                "mp3_url": mp3_url,
+                "url": mp3_url,
+                "source": "freesound",
+                "sourceName": SOURCE_DISPLAY_NAMES["freesound"],
+                "duration": float(r.get("duration") or 3.0),
+            }
+        )
+        if len(items) >= 10:
+            break
+    return items
+
+
+async def search_multi_source_audios(
+    q: str = "",
+    category: str = "全部",
+    page: int = 1,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """多來源並發聚合搜尋迷因音效，各來源 5 秒超時隔離、標題去重、1~8 秒短音效優先排序。"""
+    cat_map = {
+        "全部": "",
+        "經典BGM": "bgm",
+        "綜藝音效": "cartoon",
+        "戲劇震驚": "dramatic",
+        "動漫遊戲": "anime",
+    }
+    q_clean = (q or "").strip() or cat_map.get(category, "")
+
+    async def _guarded(coro):
+        try:
+            return await asyncio.wait_for(coro, timeout=5.0)
+        except Exception:
+            return []
+
+    batches = await asyncio.gather(
+        _guarded(_fetch_myinstants(q_clean, page=page)),
+        _guarded(_fetch_101soundboards(q_clean)),
+        _guarded(_fetch_voicy(q_clean)),
+        _guarded(_fetch_bilibili_cjk(q_clean)),
+        _guarded(_fetch_freesound(q_clean)),
+        return_exceptions=True,
+    )
+
+    merged: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
+        for item in batch:
+            url = str(item.get("mp3_url") or item.get("url") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            if any(_is_similar_title(title, existing["title"]) for existing in merged):
+                continue
+            seen_urls.add(url)
+            merged.append(item)
+
+    def _rank_key(it: dict[str, Any]) -> tuple[int, float]:
+        dur = float(it.get("duration") or 3.5)
+        is_ideal_short = 1.0 <= dur <= 8.0
+        return (0 if is_ideal_short else 1, dur)
+
+    merged.sort(key=_rank_key)
+    return merged[:limit]

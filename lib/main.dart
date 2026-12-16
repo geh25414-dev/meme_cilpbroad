@@ -4126,6 +4126,10 @@ String _lastGeminiError = '';
 
       if (item.isLocalFile && await File(item.url).exists()) {
         await _audioPlayer.play(DeviceFileSource(item.url));
+      } else if (_isRagConnected && item.url.startsWith('http')) {
+        final proxiedUrl =
+            '$_ragBaseUrl/api/audio/proxy?url=${Uri.encodeComponent(item.url)}';
+        await _audioPlayer.play(UrlSource(proxiedUrl));
       } else {
         final headResp = await http
             .head(Uri.parse(item.url))
@@ -5403,14 +5407,51 @@ String _lastGeminiError = '';
                         color: Colors.white,
                       ),
                     ),
-                    title: Text(
-                      audio.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: isCompact ? 13 : 14),
+                    title: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            audio.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: isCompact ? 13 : 14),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: audio.sourceName.contains('B站')
+                                ? Colors.pinkAccent.withValues(alpha: 0.2)
+                                : (audio.sourceName.contains('101')
+                                    ? Colors.amber.withValues(alpha: 0.2)
+                                    : (audio.sourceName.contains('Voicy')
+                                        ? Colors.purpleAccent
+                                            .withValues(alpha: 0.2)
+                                        : Colors.cyanAccent
+                                            .withValues(alpha: 0.18))),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            audio.sourceName,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: audio.sourceName.contains('B站')
+                                  ? Colors.pinkAccent
+                                  : (audio.sourceName.contains('101')
+                                      ? Colors.amberAccent
+                                      : (audio.sourceName.contains('Voicy')
+                                          ? Colors.purpleAccent
+                                          : Colors.cyanAccent)),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     subtitle: Text(
-                      '來源：${audio.sourceName} • 點擊試聽',
+                      '點擊試聽 • Discord 複製 MP3 / 🎞️ 轉 MP4 貼 LINE・IG',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: isCompact ? 11 : 12),
