@@ -225,23 +225,23 @@ class _HomeScreenState extends State<HomeScreen>
     _fetchAudios(isRefresh: true);
 
     _memeScrollController.addListener(() {
-      if (_searchQuery.trim().isNotEmpty) return;
+      if (_searchQuery.trim().isEmpty) return;
       if (_memeScrollController.position.pixels >=
               _memeScrollController.position.maxScrollExtent - 300 &&
           !_isMemeLoading &&
           !_isMemeLoadingMore &&
-          _memes.length < 24) {
+          _memes.length < 96) {
         _fetchMemesByKeyword(isRefresh: false);
       }
     });
 
     _gifScrollController.addListener(() {
-      if (_searchQuery.trim().isNotEmpty) return;
+      if (_searchQuery.trim().isEmpty) return;
       if (_gifScrollController.position.pixels >=
               _gifScrollController.position.maxScrollExtent - 300 &&
           !_isGifLoading &&
           !_isGifLoadingMore &&
-          _gifs.length < _maxGifDisplayCount) {
+          _gifs.length < 60) {
         _fetchAnimationsByKeyword(isRefresh: false);
       }
     });
@@ -1281,10 +1281,12 @@ String _lastGeminiError = '';
 
       for (final raw in list) {
         if (targetList.length >= maxLimit) break;
-        final String url = (raw['url'] ?? '').toString().trim();
-        final String fullUrl = (raw['full_url'] ?? url).toString().trim();
-        final String thumbUrl =
-            (raw['thumbnail_url'] ?? url).toString().trim();
+        final String url =
+            _normalizeBackendAssetUrl((raw['url'] ?? '').toString().trim());
+        final String fullUrl = _normalizeBackendAssetUrl(
+            (raw['full_url'] ?? url).toString().trim());
+        final String thumbUrl = _normalizeBackendAssetUrl(
+            (raw['thumbnail_url'] ?? url).toString().trim());
         if (url.isEmpty ||
             url.toLowerCase().startsWith('data:') ||
             (!url.startsWith('http://') && !url.startsWith('https://')) ||
@@ -3407,7 +3409,8 @@ String _lastGeminiError = '';
       }
 
       http.Response? response;
-      for (final candUrl in candidateUrls) {
+      for (final rawCandUrl in candidateUrls) {
+        final candUrl = _normalizeBackendAssetUrl(rawCandUrl);
         try {
           final uri = Uri.parse(candUrl);
           final directResp = await http.get(
@@ -6049,19 +6052,35 @@ String _lastGeminiError = '';
     ragUrlCtrl.dispose();
   }
 
+  String _normalizeBackendAssetUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return trimmed;
+    if (trimmed.startsWith('/api/')) {
+      return '$_ragBaseUrl$trimmed';
+    }
+    if (trimmed.startsWith('http://127.0.0.1:8000/api/')) {
+      return '$_ragBaseUrl${trimmed.substring('http://127.0.0.1:8000'.length)}';
+    }
+    if (trimmed.startsWith('http://localhost:8000/api/')) {
+      return '$_ragBaseUrl${trimmed.substring('http://localhost:8000'.length)}';
+    }
+    return trimmed;
+  }
+
   String _buildProxiedImageUrl(String rawUrl, {bool staticFrame = false}) {
-    final lower = rawUrl.toLowerCase();
+    final normalized = _normalizeBackendAssetUrl(rawUrl);
+    final lower = normalized.toLowerCase();
     if (lower.contains('giphy.com') || lower.contains('supabase.co')) {
-      return rawUrl;
+      return normalized;
     }
     if (!_isRagConnected ||
-        !rawUrl.startsWith('http') ||
-        rawUrl.startsWith('$_ragBaseUrl/api/web/image_proxy')) {
-      return rawUrl;
+        !normalized.startsWith('http') ||
+        normalized.startsWith('$_ragBaseUrl/api/')) {
+      return normalized;
     }
-    final thumb = _webThumbnailUrls[rawUrl] ?? '';
+    final thumb = _webThumbnailUrls[rawUrl] ?? _webThumbnailUrls[normalized] ?? '';
     final buffer = StringBuffer(
-      '$_ragBaseUrl/api/web/image_proxy?url=${Uri.encodeComponent(rawUrl)}',
+      '$_ragBaseUrl/api/web/image_proxy?url=${Uri.encodeComponent(normalized)}',
     );
     if (staticFrame) buffer.write('&static_frame=1');
     if (thumb.isNotEmpty) buffer.write('&thumb=${Uri.encodeComponent(thumb)}');

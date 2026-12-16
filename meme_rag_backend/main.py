@@ -711,7 +711,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
         g_coro1, g_coro2, g_coro3, g_coro4, giphy_coro, return_exceptions=True
     )
 
-    merged: list[dict] = [k for k in kb_items if not k.get("is_text_only_kb")]
+    merged: list[dict] = [] if prefer_web else [k for k in kb_items if not k.get("is_text_only_kb")]
     if isinstance(res1, list):
         merged.extend(res1)
     if isinstance(res2, list):
@@ -722,6 +722,8 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
         merged.extend(res4)
     if isinstance(giphy_res, list):
         merged.extend(giphy_res)
+    if prefer_web:
+        merged.extend(k for k in kb_items if not k.get("is_text_only_kb"))
 
     if not merged:
         mkt = "en-US" if is_pure_en else ("ja-JP" if lang == "ja-JP" else "zh-TW")
@@ -772,11 +774,12 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
         excluded_urls = set(reranked.get("excluded_urls") or [])
         reordered: list[dict] = []
         used: set[str] = set()
-        # 知識庫置頂圖優先保留（僅保留非影片封面的乾淨圖源）
-        for c in top12:
-            if c.get("is_chroma_kb") and not c.get("is_text_only_kb") and c["url"] not in used:
-                used.add(c["url"])
-                reordered.append(c)
+        # 僅在「經典梗圖優先」模式下將知識庫置頂圖優先保留
+        if not prefer_web:
+            for c in top12:
+                if c.get("is_chroma_kb") and not c.get("is_text_only_kb") and c["url"] not in used:
+                    used.add(c["url"])
+                    reordered.append(c)
         for hit in reranked.get("results") or []:
             u = hit.get("url", "")
             cand = by_url.get(u)

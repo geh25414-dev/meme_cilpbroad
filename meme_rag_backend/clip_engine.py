@@ -124,20 +124,28 @@ def query_clip_visual_hits(query: str, max_hits: int = 6) -> list[dict]:
         vec = encode_clip_text(clean_q, local_only=True)
         res = col.query(
             query_embeddings=[vec],
-            n_results=min(max(max_hits * 2, 8), total),
-            include=["metadatas", "distances"],
+            n_results=min(max(max_hits * 3, 12), total),
+            include=["metadatas", "distances", "documents"],
         )
         hits: list[dict] = []
+        q_lower = clean_q.lower()
+        q_tokens = [t for t in q_lower.split() if len(t) >= 2]
         for i, mid in enumerate((res.get("ids") or [[]])[0]):
             meta = dict((res.get("metadatas") or [[]])[0][i] or {})
+            doc_txt = str((res.get("documents") or [[]])[0][i] or "")
             sim = max(0.0, 1.0 - float((res.get("distances") or [[]])[0][i]))
-            # CLIP 圖文餘弦相似度通常落在 0.22~0.38 區間
-            if sim < 0.24:
+            if sim < 0.28:
                 continue
             image_url = str(meta.get("image_url") or meta.get("public_url") or "").strip()
             if not image_url.startswith("http"):
                 continue
             title = str(meta.get("title") or meta.get("canonical_name") or clean_q).strip()
+            searchable = f"{title} {doc_txt}".lower()
+            text_match = q_lower in searchable or any(tok in searchable for tok in q_tokens)
+            if not text_match and sim < 0.39:
+                # 純像素比對若無文字關聯且相似度未達高門檻，僅作為低權重補充，避免蓋過正牌搜圖結果
+                continue
+            base_score = min(0.88, sim * 1.65) + (0.18 if text_match else 0.0)
             hits.append(
                 {
                     "url": image_url,
@@ -149,7 +157,7 @@ def query_clip_visual_hits(query: str, max_hits: int = 6) -> list[dict]:
                     "match_reason": f"畫面像素視覺比對命中（相似度 {sim:.2f}）",
                     "is_clip_visual": True,
                     "similarity": round(sim, 4),
-                    "score": round(min(0.95, sim * 2.2), 4),
+                    "score": round(min(0.95, base_score), 4),
                 }
             )
         hits.sort(key=lambda x: x["score"], reverse=True)

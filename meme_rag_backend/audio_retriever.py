@@ -25,6 +25,7 @@ USER_AGENT = (
 
 SOURCE_DISPLAY_NAMES = {
     "myinstants": "Myinstants",
+    "voicemod_tuna": "Tuna音效庫",
     "101soundboards": "101Sound",
     "voicy": "Voicy",
     "bilibili": "B站原聲",
@@ -227,52 +228,120 @@ async def _fetch_voicy(query: str) -> list[dict[str, Any]]:
     return out[:10]
 
 
-def _sync_fetch_bilibili_short_audios(query: str) -> list[dict[str, Any]]:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "extract_flat": False,
-        "format": "bestaudio/best",
-        "socket_timeout": 4,
-    }
+async def _fetch_voicemod_tuna(query: str, page: int = 1) -> list[dict[str, Any]]:
+    search_q = (query or "").strip() or "meme"
+    url = (
+        f"https://tuna-api.voicemod.net/v1/sounds/search"
+        f"?search={quote(search_q)}&page={max(1, page)}&size=10"
+    )
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    async with httpx.AsyncClient(headers=headers, timeout=5.0) as client:
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+
     items: list[dict[str, Any]] = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"bilisearch8:{query}", download=False)
-    for entry in (info or {}).get("entries") or []:
-        if not isinstance(entry, dict):
+    for it in data.get("items") or []:
+        if not isinstance(it, dict):
             continue
-        dur = float(entry.get("duration") or 0.0)
-        if dur <= 0 or dur > 15.0:
+        mp3_url = str(it.get("path") or "").strip()
+        if not mp3_url.startswith("http"):
             continue
-        stream_url = str(entry.get("url") or "").strip()
-        if not stream_url.startswith("http"):
-            # 嘗試從 requested_formats / formats 找音訊流
-            for fmt in entry.get("formats") or []:
-                if isinstance(fmt, dict) and fmt.get("acodec") != "none" and str(fmt.get("url") or "").startswith("http"):
-                    stream_url = str(fmt["url"])
-                    break
-        if not stream_url.startswith("http"):
-            continue
-        title = str(entry.get("title") or "B站迷因原聲").strip()
+        title = str(it.get("title") or it.get("slug") or "Tuna Clip").strip()
+        props = it.get("properties") if isinstance(it.get("properties"), dict) else {}
+        raw_dur = props.get("duration") or it.get("duration") or 3.5
+        try:
+            dur = float(raw_dur)
+            if dur > 100:
+                dur = dur / 1000.0
+        except Exception:
+            dur = 3.5
         items.append(
             {
-                "id": _make_id("bilibili", stream_url),
+                "id": _make_id("voicemod_tuna", mp3_url),
                 "title": title[:60],
-                "mp3_url": stream_url,
-                "url": stream_url,
-                "source": "bilibili",
-                "sourceName": SOURCE_DISPLAY_NAMES["bilibili"],
-                "duration": dur,
+                "mp3_url": mp3_url,
+                "url": mp3_url,
+                "source": "voicemod_tuna",
+                "sourceName": SOURCE_DISPLAY_NAMES["voicemod_tuna"],
+                "duration": round(dur, 2),
             }
         )
+        if len(items) >= 10:
+            break
     return items
+
+
+def _parse_bili_duration_sec(dur_str: str) -> float:
+    parts = str(dur_str or "").strip().split(":")
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except Exception:
+        pass
+    return 999.0
 
 
 async def _fetch_bilibili_cjk(query: str) -> list[dict[str, Any]]:
     if not query or not re.search(r"[\u4e00-\u9fff]", query):
         return []
-    return await asyncio.to_thread(_sync_fetch_bilibili_short_audios, query)
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "zh-TW,zh;q=0.9"}
+    items: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=5.0) as client:
+        # 先取得 buvid3 cookie 避免 B站 412 阻擋
+        await client.get("https://www.bilibili.com/")
+        search_url = (
+            f"https://api.bilibili.com/x/web-interface/search/type"
+            f"?search_type=video&keyword={quote(query)}&duration=1"
+        )
+        r = await client.get(search_url, headers={"Referer": "https://search.bilibili.com/"})
+        if r.status_code != 200:
+            return []
+        raw_results = ((r.json().get("data") or {}).get("result") or [])
+        short_candidates = []
+        for entry in raw_results:
+            dur_sec = _parse_bili_duration_sec(entry.get("duration", ""))
+            if 0 < dur_sec <= 20.0 and entry.get("bvid"):
+                short_candidates.append((entry, dur_sec))
+            if len(short_candidates) >= 5:
+                break
+
+        for entry, dur_sec in short_candidates:
+            bvid = str(entry["bvid"])
+            title = re.sub(r"<[^>]+>", "", str(entry.get("title") or "B站迷因原聲")).strip()
+            try:
+                vr = await client.get(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}")
+                cid = ((vr.json().get("data") or {}).get("cid"))
+                if not cid:
+                    continue
+                pr = await client.get(
+                    f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=16&fnval=16"
+                )
+                pdata = pr.json().get("data") or {}
+                audios = ((pdata.get("dash") or {}).get("audio") or [])
+                stream_url = str(audios[0].get("baseUrl") or "") if audios else ""
+                if not stream_url:
+                    durls = pdata.get("durl") or []
+                    stream_url = str(durls[0].get("url") or "") if durls else ""
+                if not stream_url.startswith("http"):
+                    continue
+                items.append(
+                    {
+                        "id": _make_id("bilibili", bvid),
+                        "title": title[:60],
+                        "mp3_url": stream_url,
+                        "url": stream_url,
+                        "source": "bilibili",
+                        "sourceName": SOURCE_DISPLAY_NAMES["bilibili"],
+                        "duration": dur_sec,
+                    }
+                )
+            except Exception:
+                continue
+    return items
 
 
 async def _fetch_freesound(query: str) -> list[dict[str, Any]]:
@@ -322,11 +391,16 @@ async def search_multi_source_audios(
     cat_map = {
         "全部": "",
         "經典BGM": "bgm",
+        "song": "bgm",
+        "bgm": "bgm",
         "綜藝音效": "cartoon",
+        "cartoon": "cartoon",
         "戲劇震驚": "dramatic",
+        "dramatic": "dramatic",
         "動漫遊戲": "anime",
+        "anime": "anime",
     }
-    q_clean = (q or "").strip() or cat_map.get(category, "")
+    q_clean = (q or "").strip() or cat_map.get(category, cat_map.get(category.lower(), ""))
 
     async def _guarded(coro):
         try:
@@ -336,6 +410,7 @@ async def search_multi_source_audios(
 
     batches = await asyncio.gather(
         _guarded(_fetch_myinstants(q_clean, page=page)),
+        _guarded(_fetch_voicemod_tuna(q_clean, page=page)),
         _guarded(_fetch_101soundboards(q_clean)),
         _guarded(_fetch_voicy(q_clean)),
         _guarded(_fetch_bilibili_cjk(q_clean)),
