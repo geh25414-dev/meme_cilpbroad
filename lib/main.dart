@@ -135,6 +135,7 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isAiSearching = false;
   bool _enableWebAiSearch = true;
   bool _preferPrivateLibrary = true;
+  bool _notebookShowAudioOnly = false;
   String _webAiStatusHint = '';
   final Map<String, String> _webAiMatchReasons = {};
   final Map<String, String> _webThumbnailUrls = {};
@@ -3431,8 +3432,11 @@ String _lastGeminiError = '';
 
         if (_isRagConnected) {
           try {
+            final proxyUrl = item.isAudio
+                ? '$_ragBaseUrl/api/audio/proxy?url=${Uri.encodeComponent(candUrl)}'
+                : _buildProxiedImageUrl(candUrl);
             final proxiedResp = await http
-                .get(Uri.parse(_buildProxiedImageUrl(candUrl)))
+                .get(Uri.parse(proxyUrl))
                 .timeout(const Duration(seconds: 8));
             if (proxiedResp.statusCode == 200 &&
                 proxiedResp.bodyBytes.isNotEmpty) {
@@ -4903,8 +4907,39 @@ String _lastGeminiError = '';
                 return keywords.every((kw) => searchableBlob.contains(kw));
               }).toList());
 
+    final List<MediaItem> imageItems =
+        filtered.where((e) => !e.isAudio).toList();
+    final List<MediaItem> audioItems =
+        filtered.where((e) => e.isAudio).toList();
+    final List<MediaItem> activeGridItems =
+        _notebookShowAudioOnly ? audioItems : imageItems;
+
     return Column(
       children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 0),
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: Text('🖼️ 圖片 / 動圖 (${imageItems.length})',
+                    style: const TextStyle(fontSize: 12)),
+                selected: !_notebookShowAudioOnly,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) =>
+                    setState(() => _notebookShowAudioOnly = false),
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: Text('🎵 收藏音效 (${audioItems.length})',
+                    style: const TextStyle(fontSize: 12)),
+                selected: _notebookShowAudioOnly,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) =>
+                    setState(() => _notebookShowAudioOnly = true),
+              ),
+            ],
+          ),
+        ),
         Container(
           margin: const EdgeInsets.fromLTRB(10, 6, 10, 4),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -5011,13 +5046,82 @@ String _lastGeminiError = '';
               ),
             ),
           )
-        else
+        else if (_notebookShowAudioOnly)
           Expanded(
-            child: filtered.isEmpty
+            child: audioItems.isEmpty
                 ? Center(
                     child: Text(q.isEmpty
-                        ? '小簿子目前是空的！按 Ctrl+V 貼上動圖、聲音、圖片或截圖吧～'
-                        : '找不到符合「$_searchQuery」的收藏，試試描述畫面人物或按 Enter 啟動 AI 語意搜尋'),
+                        ? '小簿子尚未收藏任何音效，去「迷因語音」分頁點愛心收藏吧～'
+                        : '找不到符合「$_searchQuery」的收藏音效'),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.all(10),
+                    itemCount: audioItems.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 6),
+                    itemBuilder: (context, index) {
+                      final audio = audioItems[index];
+                      final isPlaying = _playingAudioId == audio.id;
+                      return Card(
+                        color: Colors.grey.shade900,
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: isPlaying
+                                ? Colors.deepOrange
+                                : Colors.grey.shade800,
+                            child: Icon(
+                              isPlaying ? Icons.stop : Icons.play_arrow,
+                              color: Colors.white,
+                            ),
+                          ),
+                          title: Text(
+                            audio.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            '${audio.sourceName} • 點擊試聽 • 右側可複製 MP3 或轉 MP4',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          onTap: () => _safeToggleAudio(audio),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.movie_filter_rounded,
+                                    color: Colors.cyanAccent),
+                                tooltip: '轉為有聲 MP4 貼至 LINE / IG / Messenger',
+                                onPressed: () =>
+                                    _copyAudioAsMp4ToClipboard(audio),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.copy_rounded),
+                                tooltip: '複製 MP3（Discord 專用）',
+                                onPressed: () =>
+                                    _copyRelayFileToClipboard(audio),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline,
+                                    color: Colors.redAccent),
+                                tooltip: '從小簿子移除',
+                                onPressed: () =>
+                                    _toggleFavoriteInNotebook(audio),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          )
+        else
+          Expanded(
+            child: activeGridItems.isEmpty
+                ? Center(
+                    child: Text(q.isEmpty
+                        ? '小簿子圖片區目前是空的！按 Ctrl+V 貼上動圖、圖片或截圖吧～'
+                        : '找不到符合「$_searchQuery」的圖片收藏，試試描述畫面人物或按 Enter 啟動 AI 語意搜尋'),
                   )
                 : GridView.builder(
                     padding: const EdgeInsets.all(10),
@@ -5028,9 +5132,9 @@ String _lastGeminiError = '';
                       mainAxisSpacing: 8,
                       childAspectRatio: 0.74,
                     ),
-                    itemCount: filtered.length,
+                    itemCount: activeGridItems.length,
                     itemBuilder: (context, index) {
-                      final item = filtered[index];
+                      final item = activeGridItems[index];
                       final isPlaying = _playingAudioId == item.id;
                       // 畫面僅顯示使用者可見的標籤（隱藏 AI:... 索引字串以免撐破版面）
                       final visibleTags = item.tags
