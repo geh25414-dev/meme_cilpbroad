@@ -117,8 +117,10 @@ class _HomeScreenState extends State<HomeScreen>
   // =========================================================================
   // 請在系統設定介面手動輸入你的 Gemini API Key（不將預設 Key 編譯進正式版執行檔）
   static const String _geminiApiKey = '';
+  // ignore: unused_field
   static const MethodChannel _sniperChannel =
       MethodChannel('com.memecilpbroad/native_sniper');
+  // ignore: unused_field
   bool _sniperDialogOpen = false;
   static const String _defaultRagBaseUrl = String.fromEnvironment(
     'RAG_BASE_URL',
@@ -208,32 +210,6 @@ class _HomeScreenState extends State<HomeScreen>
     );
 
     unawaited(_initBackendStartup());
-
-    if (Platform.isWindows) {
-      _sniperChannel.setMethodCallHandler((call) async {
-        if (call.method == 'onSniperTriggered' && mounted) {
-          final args = Map<String, dynamic>.from(call.arguments as Map? ?? {});
-          final ocrText = (args['ocrText'] ?? '').toString().trim();
-          final processName = (args['processName'] ?? '').toString().trim();
-          unawaited(_showSniperQuickPickDialog(ocrText, processName));
-        }
-      });
-      Future.delayed(const Duration(seconds: 2), () async {
-        try {
-          final ok =
-              await _sniperChannel.invokeMethod<bool>('isHotkeyRegistered');
-          if (ok == false && mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                    '⚠️ 全域熱鍵 Alt+Q 可能已被其他軟體佔用，仍可點右上角 ⚡ 按鈕觸發讀心推薦'),
-                duration: Duration(seconds: 4),
-              ),
-            );
-          }
-        } catch (_) {}
-      });
-    }
 
     _tabController = TabController(length: 4, vsync: this);
     _tabController.addListener(() {
@@ -3656,6 +3632,7 @@ String _lastGeminiError = '';
     }
   }
 
+  // ignore: unused_element
   Future<void> _adaptiveCopyAndAutoPaste(
       MediaItem item, String processName) async {
     final procLower = processName.toLowerCase();
@@ -3697,6 +3674,7 @@ String _lastGeminiError = '';
     }
   }
 
+  // ignore: unused_element
   Future<void> _showSniperQuickPickDialog(
       String initialOcr, String processName) async {
     if (_sniperDialogOpen || !mounted) return;
@@ -3968,6 +3946,7 @@ String _lastGeminiError = '';
     }
   }
 
+  // ignore: unused_element
   Future<void> _showVideoToGifDialog() async {
     if (!_isRagConnected) {
       if (mounted) {
@@ -4093,6 +4072,7 @@ String _lastGeminiError = '';
     urlCtrl.dispose();
   }
 
+  // ignore: unused_element
   Future<void> _triggerTrendingCrawl() async {
     if (!_isRagConnected) {
       if (mounted) {
@@ -4353,38 +4333,6 @@ String _lastGeminiError = '';
                       onPressed: () => _clearTempRelayFolder(silent: false),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.bolt_rounded,
-                          size: 19, color: Colors.cyanAccent),
-                      tooltip: '讀心推圖 (全域熱鍵 Alt+Q)',
-                      padding: EdgeInsets.zero,
-                      constraints:
-                          const BoxConstraints(minWidth: 32, minHeight: 32),
-                      onPressed: () {
-                        if (Platform.isWindows) {
-                          unawaited(
-                              _sniperChannel.invokeMethod('triggerCapture'));
-                        }
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.movie_creation_outlined,
-                          size: 19, color: Colors.pinkAccent),
-                      tooltip: '貼上短影音網址一鍵切 GIF',
-                      padding: EdgeInsets.zero,
-                      constraints:
-                          const BoxConstraints(minWidth: 32, minHeight: 32),
-                      onPressed: _showVideoToGifDialog,
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.local_fire_department_rounded,
-                          size: 19, color: Colors.deepOrangeAccent),
-                      tooltip: '立即巡檢 PTT / 巴哈今日熱梗',
-                      padding: EdgeInsets.zero,
-                      constraints:
-                          const BoxConstraints(minWidth: 32, minHeight: 32),
-                      onPressed: _triggerTrendingCrawl,
-                    ),
-                    IconButton(
                       icon: const Icon(Icons.settings, size: 19),
                       tooltip: 'API Key 設定 (Gemini / GIPHY)',
                       padding: EdgeInsets.zero,
@@ -4423,29 +4371,6 @@ String _lastGeminiError = '';
                         _currentUserAccount ?? '帳號密碼登入',
                         style: const TextStyle(fontSize: 12),
                       ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.bolt_rounded,
-                          color: Colors.cyanAccent),
-                      tooltip: '讀心推圖 (全域熱鍵 Alt+Q)',
-                      onPressed: () {
-                        if (Platform.isWindows) {
-                          unawaited(
-                              _sniperChannel.invokeMethod('triggerCapture'));
-                        }
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.movie_creation_outlined,
-                          color: Colors.pinkAccent),
-                      tooltip: '貼上短影音網址一鍵切 GIF',
-                      onPressed: _showVideoToGifDialog,
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.local_fire_department_rounded,
-                          color: Colors.deepOrangeAccent),
-                      tooltip: '立即巡檢 PTT / 巴哈今日熱梗',
-                      onPressed: _triggerTrendingCrawl,
                     ),
                     IconButton(
                       icon: const Icon(Icons.refresh),
@@ -4568,8 +4493,8 @@ String _lastGeminiError = '';
                       const SizedBox(width: 6),
                       Tooltip(
                         message: _preferPrivateLibrary
-                            ? '目前：私有圖庫優先（海綿寶寶 / 截圖庫 / 補圖學習 / CLIP 優先，點擊切換為網路圖優先）'
-                            : '目前：網路圖優先（Google / GIPHY 網路搜尋優先，點擊切換為私有圖庫優先）',
+                            ? '經典梗圖優先 (點擊切換網路圖優先)'
+                            : '網路圖優先 (點擊切換經典梗圖優先)',
                         child: ActionChip(
                           visualDensity: isCompact
                               ? VisualDensity.compact
@@ -4588,7 +4513,7 @@ String _lastGeminiError = '';
                           ),
                           label: Text(
                             _preferPrivateLibrary
-                                ? (isCompact ? '私有庫' : '私有圖庫優先')
+                                ? (isCompact ? '經典梗圖' : '經典梗圖優先')
                                 : (isCompact ? '網路圖' : '網路圖優先'),
                             style: TextStyle(fontSize: isCompact ? 11 : 12),
                           ),
