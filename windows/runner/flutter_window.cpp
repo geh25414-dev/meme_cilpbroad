@@ -27,6 +27,10 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  sniper_bridge_ = std::make_unique<SniperBridge>();
+  sniper_bridge_->Initialize(
+      GetHandle(), flutter_controller_->engine()->messenger());
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +44,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (sniper_bridge_) {
+    sniper_bridge_->Unregister();
+    sniper_bridge_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -64,6 +72,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+    case WM_HOTKEY:
+      if (wparam == SniperBridge::kSniperHotkeyId && sniper_bridge_) {
+        sniper_bridge_->HandleHotkey();
+        return 0;
+      }
+      break;
+    case SniperBridge::kMsgSniperReady:
+      if (sniper_bridge_) {
+        sniper_bridge_->HandleSniperReadyMessage();
+        return 0;
+      }
       break;
   }
 

@@ -1825,32 +1825,55 @@ async def distill_text_context_to_kb(
     }
 
 
+def _to_clean_rgb(frame: Image.Image) -> Image.Image:
+    """安全將帶透明色盤的 GIF/WebP 幀合成至白底 RGB，避免直接 convert('RGB') 造成黑底或破圖。"""
+    rgba = frame.convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    return Image.alpha_composite(bg, rgba).convert("RGB")
+
+
 def _build_contact_sheet_from_bytes(image_bytes: bytes, mime_type: str = "") -> Image.Image:
-    """純記憶體處理靜態圖或 1 秒動圖（GIF / WebP）：抽取頭、中、尾最多 3 幀拼成橫向聯絡表。"""
+    """純記憶體處理靜態圖或 1 秒動圖（GIF / WebP）：抽取頭、中、尾最多 3 幀（或單幀放大）避免字體過小模糊。"""
     with Image.open(io.BytesIO(image_bytes)) as img:
         n_frames = int(getattr(img, "n_frames", 1) or 1)
         is_anim = bool(getattr(img, "is_animated", False) and n_frames > 1)
         if not is_anim or n_frames <= 1:
-            return img.convert("RGB")
+            rgb = _to_clean_rgb(img)
+            if max(rgb.size) < 384:
+                scale = 512 / max(1, max(rgb.size))
+                rgb = rgb.resize(
+                    (max(1, int(rgb.width * scale)), max(1, int(rgb.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            return rgb
 
         frame_indices = sorted(set([0, n_frames // 2, n_frames - 1]))[:3]
         frames: list[Image.Image] = []
         for idx in frame_indices:
             try:
                 img.seek(idx)
-                frames.append(ImageOps.pad(img.convert("RGB"), (320, 320), color=(24, 24, 28)))
+                rgb = _to_clean_rgb(img)
+                frames.append(ImageOps.pad(rgb, (512, 512), color=(24, 24, 28)))
             except Exception:
                 continue
 
         if not frames:
             img.seek(0)
-            return img.convert("RGB")
+            return _to_clean_rgb(img)
         if len(frames) == 1:
             return frames[0]
 
-        sheet = Image.new("RGB", (320 * len(frames), 320), (24, 24, 28))
-        for i, fr in enumerate(frames):
-            sheet.paste(fr, (i * 320, 0))
+        if len(frames) == 2:
+            sheet = Image.new("RGB", (1024, 512), (24, 24, 28))
+            sheet.paste(frames[0], (0, 0))
+            sheet.paste(frames[1], (512, 0))
+            return sheet
+
+        # 3 幀使用 2x2 均衡網格 (1024x1024)，避免 3:1 過長橫條被模型壓縮變模糊
+        sheet = Image.new("RGB", (1024, 1024), (24, 24, 28))
+        coords = [(0, 0), (512, 0), (0, 512)]
+        for fr, (x, y) in zip(frames[:3], coords):
+            sheet.paste(fr, (x, y))
         return sheet
 
 

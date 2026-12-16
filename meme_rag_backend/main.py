@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from google_retriever import ResidentGoogleImagesRetriever  # noqa: E402
+from clip_engine import query_clip_visual_hits  # noqa: E402
 from knowledge_distiller import (  # noqa: E402
     approve_teach_miss_entry,
     distill_media_bytes_to_kb,
@@ -54,10 +56,13 @@ from pipeline import (  # noqa: E402
     query_local_spongebob_hits,
     query_remote_gallery_hits,
     query_search_miss_hits,
+    query_trending_and_video_hits,
     record_feedback,
     rerank_web_grid,
     search_meme_audios,
     search_memes_with_expansion,
+    strip_conversational_filler,
+    translate_situational_query_to_meme_queries,
 )
 
 google_retriever = ResidentGoogleImagesRetriever()
@@ -371,11 +376,13 @@ class ClickFeedbackRequest(BaseModel):
     query: str
     title: str = ""
     description: str = ""
+    url: str = ""
+    is_positive: bool = True
 
 
 @app.post("/api/feedback/click")
 async def record_click_feedback_endpoint(payload: ClickFeedbackRequest):
-    """日常搜尋點擊自動累積訓練集：接收前端點擊的查詢與圖片標題描述，去重後寫入 training_pairs.jsonl。"""
+    """日常搜尋點擊與收藏／取消收藏訓練回饋：正向寫入訓練對，反向（取消收藏）移除同筆正向並記錄負樣本。"""
     import json
     from datetime import datetime, timezone
 
@@ -384,7 +391,54 @@ async def record_click_feedback_endpoint(payload: ClickFeedbackRequest):
         raise HTTPException(status_code=400, detail="query 不可為空")
 
     pos_parts = [p.strip() for p in (payload.title, payload.description) if (p or "").strip()]
-    positive = " | ".join(pos_parts) if pos_parts else clean_q
+    target_text = " | ".join(pos_parts) if pos_parts else clean_q
+
+    if not payload.is_positive:
+        # 取消收藏（反向回饋）：移除先前的 favorite_positive 配對，並寫入負樣本紀錄
+        kept_lines: list[str] = []
+        removed_cnt = 0
+        if os.path.exists(TRAINING_PAIRS_PATH):
+            with open(TRAINING_PAIRS_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                        if (
+                            obj.get("source") == "favorite_positive"
+                            and str(obj.get("query") or "").strip() == clean_q
+                            and (
+                                (payload.url and obj.get("url") == payload.url)
+                                or str(obj.get("positive") or "").strip() == target_text
+                            )
+                        ):
+                            removed_cnt += 1
+                            continue
+                    except Exception:
+                        pass
+                    kept_lines.append(raw)
+            with open(TRAINING_PAIRS_PATH, "w", encoding="utf-8") as f:
+                for l in kept_lines:
+                    f.write(l + "\n")
+
+        neg_entry = {
+            "query": clean_q,
+            "negative": target_text,
+            "url": payload.url.strip(),
+            "title": payload.title.strip(),
+            "label": -1,
+            "source": "unfavorite_negative",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        with open(TRAINING_PAIRS_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(neg_entry, ensure_ascii=False) + "\n")
+
+        return {
+            "status": "negative_recorded",
+            "query": clean_q,
+            "removed_positives": removed_cnt,
+        }
 
     existing_pairs: set[tuple[str, str]] = set()
     if os.path.exists(TRAINING_PAIRS_PATH):
@@ -402,15 +456,17 @@ async def record_click_feedback_endpoint(payload: ClickFeedbackRequest):
                 except Exception:
                     continue
 
-    if (clean_q, positive) in existing_pairs:
+    if (clean_q, target_text) in existing_pairs:
         return {"status": "deduplicated", "query": clean_q, "added": False}
 
     entry = {
         "query": clean_q,
-        "positive": positive,
-        "positive_doc": positive,
+        "positive": target_text,
+        "positive_doc": target_text,
+        "url": payload.url.strip(),
         "title": payload.title.strip(),
-        "source": "click_feedback",
+        "label": 1,
+        "source": "favorite_positive" if payload.url else "click_feedback",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     with open(TRAINING_PAIRS_PATH, "a", encoding="utf-8") as f:
@@ -444,7 +500,7 @@ async def submit_feedback(payload: FeedbackRequest):
 
 
 @app.get("/api/web/search")
-async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
+async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority: str = "private"):
     raw_query = re.sub(r"\s+", " ", (q or "").strip())
     if not raw_query:
         return {
@@ -457,8 +513,10 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
             "expanded_keywords": [],
             "results": [],
         }
+    core_query = strip_conversational_filler(raw_query)
+    prefer_web = priority.strip().lower() == "web"
 
-    cache_key = (raw_query.lower(), type.lower(), ai_rerank)
+    cache_key = (raw_query.lower(), type.lower(), ai_rerank, "web" if prefer_web else "private")
     cached = _WEB_SEARCH_CACHE.get(cache_key)
     if cached is not None:
         cached_ts, cached_payload = cached
@@ -469,23 +527,31 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
 
     gif_only = type.lower() == "gif"
 
-    # 優先檢索人工補圖學習錨點、本地《海綿寶寶》原版截圖與靜態截圖站知識庫
-    miss_hits: list[dict] = await asyncio.to_thread(query_search_miss_hits, raw_query, 6)
+    # 優先檢索人工補圖學習錨點、本地《海綿寶寶》原版截圖、靜態截圖站知識庫、社群熱梗／影音切片動圖與 Chinese-CLIP 跨模態視覺比對
+    miss_hits, trending_video_hits = await asyncio.gather(
+        asyncio.to_thread(query_search_miss_hits, raw_query, 6),
+        asyncio.to_thread(query_trending_and_video_hits, raw_query, 8, gif_only),
+    )
     if gif_only:
         miss_hits = [m for m in miss_hits if m.get("is_animated")]
     spongebob_hits: list[dict] = []
     gallery_hits: list[dict] = []
+    clip_hits: list[dict] = []
     if not gif_only:
-        spongebob_hits, gallery_hits = await asyncio.gather(
+        spongebob_hits, gallery_hits, clip_hits = await asyncio.gather(
             asyncio.to_thread(query_local_spongebob_hits, raw_query, 12),
             asyncio.to_thread(query_remote_gallery_hits, raw_query, 12),
+            asyncio.to_thread(query_clip_visual_hits, core_query, 6),
         )
-        priority_hits = sorted(
-            miss_hits + spongebob_hits + gallery_hits,
-            key=lambda x: x.get("score", 0),
-            reverse=True,
-        )
-        if priority_hits and (len(priority_hits) >= 6 or priority_hits[0].get("score", 0) >= 0.72):
+    else:
+        spongebob_hits, gallery_hits, clip_hits = [], [], []
+    priority_hits = sorted(
+        miss_hits + trending_video_hits + spongebob_hits + gallery_hits + clip_hits,
+        key=lambda x: x.get("score", 0),
+        reverse=True,
+    )
+    if not gif_only:
+        if not prefer_web and priority_hits and (len(priority_hits) >= 6 or priority_hits[0].get("score", 0) >= 0.72):
             if len(priority_hits) >= 6:
                 top_mode = (
                     "search_miss_correction"
@@ -523,13 +589,15 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
 
     kb_items: list[dict] = []
     kb_extra_query: str = ""
+    en_meme_queries: list[str] = []
+    zh_meme_queries: list[str] = []
     kb_lore: str = ""
     use_visual_rerank = False
 
-    if is_long_or_situational_query(raw_query):
-        # 第二分流：長句描述或純情緒／動作短詞 -> 本地知識庫語意翻譯 + Gemini 視覺網格重排
+    if is_long_or_situational_query(core_query):
+        # 第二分流：長句描述或純情緒／動作短詞 -> 猜測心情＋本地知識庫翻譯 + 多路中英迷因檢索 + 視覺網格重排
         use_visual_rerank = bool(ai_rerank)
-        kb_res = await asyncio.to_thread(find_kb_translation_for_long_query, raw_query)
+        kb_res = await asyncio.to_thread(find_kb_translation_for_long_query, core_query)
         if kb_res and kb_res.get("standard_name"):
             search_term = kb_res["standard_name"]
             route_mode = "rag_translation"
@@ -538,13 +606,17 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
                 kb_items.append(kb_res["kb_item"])
                 kb_lore = str(kb_res["kb_item"].get("match_reason") or "")
         else:
-            search_term = await asyncio.to_thread(condense_long_query_to_meme_name, raw_query)
+            trans = await asyncio.to_thread(translate_situational_query_to_meme_queries, core_query)
+            zh_meme_queries = list(trans.get("zh_queries") or [])
+            en_meme_queries = list(trans.get("en_queries") or [])
+            search_term = zh_meme_queries[0] if zh_meme_queries else trans["zh_query"]
+            mood_label = trans.get("inferred_mood") or trans.get("short_label") or search_term
             route_mode = "llm_condense"
-            route_hint = f"[知識庫翻譯 -> {search_term}]"
+            route_hint = f"[猜測心情: {mood_label}]"
     else:
         # 第一分流：純專有名詞短詞（<= 8 字且非純情緒／動作）-> 徹底關閉視覺網格重排，保留 Google 原生排序
         use_visual_rerank = False
-        search_term = raw_query
+        search_term = core_query
         route_mode = "direct"
         route_hint = f"[直搜原詞] {search_term}"
         kb_items = await asyncio.to_thread(query_chromadb_track_a_hits, search_term, 1, search_term)
@@ -554,7 +626,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
             if dist < 0.35:
                 aliases_list = top_kb.get("aliases_list") or []
                 main_name = aliases_list[0] if aliases_list else str(top_kb.get("title") or "").strip()
-                core_token = raw_query.split()[0].strip() if raw_query.split() else raw_query
+                core_token = core_query.split()[0].strip() if core_query.split() else core_query
                 if main_name and core_token and core_token not in main_name:
                     kb_extra_query = f"{main_name} {core_token}".strip()
                 elif main_name and main_name != raw_query:
@@ -568,31 +640,60 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
     gl = "US" if is_pure_en else ("JP" if lang == "ja-JP" else "TW")
 
     q1 = search_term
-    q2 = f"{search_term} {'gif' if gif_only else 'meme'}" if is_pure_en else f"{search_term} 梗圖"
-    expanded_keywords = [q1, q2] + ([kb_extra_query] if kb_extra_query else [])
+    if zh_meme_queries or en_meme_queries:
+        q2 = zh_meme_queries[1] if len(zh_meme_queries) > 1 else ""
+        q3 = en_meme_queries[0] if en_meme_queries else ""
+        q4 = en_meme_queries[1] if len(en_meme_queries) > 1 else ""
+        expanded_keywords = [x for x in (q1, q2, q3, q4) if x]
+    else:
+        q2 = (
+            f"{search_term} {'gif' if gif_only else 'meme'}"
+            if is_pure_en
+            else (search_term if "梗圖" in search_term else f"{search_term} 梗圖")
+        )
+        q3 = kb_extra_query
+        q4 = ""
+        expanded_keywords = [x for x in (q1, q2 if q2 != q1 else "", q3) if x]
 
-    has_english = bool(re.search(r"[A-Za-z]", search_term))
+    has_english = bool(re.search(r"[A-Za-z]", search_term)) or bool(en_meme_queries)
 
     async def _empty_list():
         return []
 
     g_coro1 = google_retriever.search_single(
-        query=q1, gif_only=gif_only, hl=hl, gl=gl, limit=12, source_label="Google 原詞"
+        query=q1, gif_only=gif_only, hl=hl, gl=gl, limit=10, source_label="中文梗圖1"
     )
-    g_coro2 = google_retriever.search_single(
-        query=q2, gif_only=gif_only, hl=hl, gl=gl, limit=12, source_label="Google 梗圖"
+    g_coro2 = (
+        google_retriever.search_single(
+            query=q2, gif_only=gif_only, hl=hl, gl=gl, limit=10, source_label="中文梗圖2"
+        )
+        if q2 and q2 != q1
+        else _empty_list()
     )
     g_coro3 = (
         google_retriever.search_single(
-            query=kb_extra_query, gif_only=gif_only, hl=hl, gl=gl, limit=10, source_label="知識庫主名稱關聯"
+            query=q3,
+            gif_only=gif_only,
+            hl="en" if en_meme_queries else hl,
+            gl="US" if en_meme_queries else gl,
+            limit=10,
+            source_label="英文迷因1" if en_meme_queries else "知識庫關聯",
         )
-        if kb_extra_query
+        if q3
         else _empty_list()
     )
-    giphy_coro = search_giphy(search_term, limit=8) if has_english else _empty_list()
+    g_coro4 = (
+        google_retriever.search_single(
+            query=q4, gif_only=gif_only, hl="en", gl="US", limit=10, source_label="英文迷因2"
+        )
+        if q4
+        else _empty_list()
+    )
+    giphy_q = en_meme_queries[0] if en_meme_queries else search_term
+    giphy_coro = search_giphy(giphy_q, limit=8) if has_english else _empty_list()
 
-    res1, res2, res3, giphy_res = await asyncio.gather(
-        g_coro1, g_coro2, g_coro3, giphy_coro, return_exceptions=True
+    res1, res2, res3, res4, giphy_res = await asyncio.gather(
+        g_coro1, g_coro2, g_coro3, g_coro4, giphy_coro, return_exceptions=True
     )
 
     merged: list[dict] = [k for k in kb_items if not k.get("is_text_only_kb")]
@@ -602,6 +703,8 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
         merged.extend(res2)
     if isinstance(res3, list):
         merged.extend(res3)
+    if isinstance(res4, list):
+        merged.extend(res4)
     if isinstance(giphy_res, list):
         merged.extend(giphy_res)
 
@@ -621,13 +724,17 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True):
     )
 
     priority_combined = sorted(
-        miss_hits + spongebob_hits + gallery_hits,
+        miss_hits + spongebob_hits + gallery_hits + clip_hits,
         key=lambda x: x.get("score", 0),
         reverse=True,
     )
     if priority_combined:
-        p_urls = {x["url"] for x in priority_combined}
-        candidates = priority_combined + [c for c in candidates if c.get("url") not in p_urls]
+        if prefer_web:
+            c_urls = {c.get("url") for c in candidates}
+            candidates = candidates + [x for x in priority_combined if x.get("url") not in c_urls]
+        else:
+            p_urls = {x["url"] for x in priority_combined}
+            candidates = priority_combined + [c for c in candidates if c.get("url") not in p_urls]
         candidates = candidates[:12]
 
     # 第二分流（長句或純情緒短詞）才啟用 Gemini 視覺網格重排；純專有名詞短詞完全跳過
@@ -795,6 +902,129 @@ async def web_expand_and_rerank(payload: WebExpandAndRerankRequest):
 async def audio_search(q: str = "", category: str = "全部", page: int = 1):
     items = await asyncio.to_thread(search_meme_audios, q, category, page)
     return {"query": q, "category": category, "page": page, "results": items}
+
+
+@app.get("/api/sounds/search")
+async def sounds_search(q: str = "", category: str = "全部", page: int = 1):
+    """非同步即時搜尋 Myinstants 公開音效庫，回傳前 15 筆含 mp3_url 的結果（8 秒超時保護）。"""
+    from urllib.parse import quote
+    from bs4 import BeautifulSoup
+
+    cat_map = {
+        "全部": "",
+        "經典BGM": "bgm",
+        "綜藝音效": "cartoon",
+        "戲劇震驚": "dramatic",
+        "動漫遊戲": "anime",
+    }
+    q_clean = (q or "").strip() or cat_map.get(category, "")
+    if q_clean:
+        target_url = f"https://www.myinstants.com/search/?name={quote(q_clean)}&page={max(1, page)}"
+    else:
+        target_url = f"https://www.myinstants.com/en/index/tw/?page={max(1, page)}"
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+    }
+    try:
+        async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=8.0) as client:
+            resp = await client.get(target_url)
+            if resp.status_code != 200:
+                return {"query": q, "count": 0, "results": [], "error": f"Myinstants 回傳 HTTP {resp.status_code}"}
+            html = resp.text
+    except Exception as exc:
+        return {"query": q, "count": 0, "results": [], "error": f"Myinstants 連線超時或失敗：{exc}"}
+
+    soup = BeautifulSoup(html, "html.parser")
+    results: list[dict] = []
+    seen: set[str] = set()
+    for block in soup.select(".instant"):
+        link_el = block.select_one(".instant-link")
+        btn_el = block.select_one("button.small-button")
+        if not link_el or not btn_el:
+            continue
+        onclick = str(btn_el.get("onclick") or "")
+        m = re.search(r"play\('([^']+\.(?:mp3|wav))'", onclick, re.IGNORECASE)
+        if not m:
+            continue
+        sound_path = m.group(1).strip()
+        mp3_url = sound_path if sound_path.startswith("http") else f"https://www.myinstants.com{sound_path}"
+        if mp3_url in seen:
+            continue
+        seen.add(mp3_url)
+        title = link_el.get_text(strip=True) or "迷因音效"
+        results.append(
+            {
+                "id": f"mi_{hashlib.md5(mp3_url.encode('utf-8')).hexdigest()[:12]}",
+                "title": title,
+                "mp3_url": mp3_url,
+                "url": mp3_url,
+                "source": "myinstants",
+                "sourceName": "Myinstants 線上音效庫" if q_clean else "Myinstants 台灣熱門",
+            }
+        )
+        if len(results) >= 15:
+            break
+
+    return {"query": q, "count": len(results), "results": results}
+
+
+@app.post("/api/sounds/to-mp4")
+async def sound_to_mp4(request: Request):
+    """將 MP3/WAV 音效極速合成為小體積 H.264/AAC MP4，支援貼上 LINE / IG / Messenger 播放。"""
+    body = await request.json()
+    audio_url = str(body.get("audio_url") or body.get("url") or "").strip()
+    audio_b64 = str(body.get("audio_base64") or "").strip()
+    title = str(body.get("title") or "迷因音效").strip()
+    max_duration = int(body.get("max_duration", 15))
+
+    audio_bytes: bytes = b""
+    if audio_b64:
+        try:
+            audio_bytes = base64.b64decode(audio_b64.split(",", 1)[-1])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"audio_base64 解碼失敗：{exc}") from exc
+    elif audio_url.startswith(("http://", "https://")):
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as client:
+                r = await client.get(
+                    audio_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                )
+                if r.status_code != 200 or not r.content:
+                    raise HTTPException(status_code=502, detail=f"下載音訊失敗 (HTTP {r.status_code})")
+                audio_bytes = r.content
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=504, detail=f"下載音訊超時：{exc}") from exc
+    else:
+        raise HTTPException(status_code=400, detail="請提供 audio_url 或 audio_base64")
+
+    from video_gif_slicer import synthesize_audio_mp4_bytes
+
+    try:
+        mp4_bytes = await asyncio.to_thread(synthesize_audio_mp4_bytes, audio_bytes, title, None, max_duration)
+        return Response(content=mp4_bytes, media_type="video/mp4")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"MP4 合成失敗：{exc}") from exc
+
+
+@app.get("/api/threads/resolve")
+async def resolve_threads_endpoint(url: str):
+    """解析 Threads 貼文真實圖片／短片，強制過濾 >30 秒的 Meta 混淆佔位長片。"""
+    from video_gif_slicer import resolve_threads_post_media
+
+    try:
+        return await asyncio.to_thread(resolve_threads_post_media, url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Threads 解析失敗：{exc}") from exc
 
 
 @app.post("/api/knowledge/ingest_url")
@@ -1024,6 +1254,59 @@ async def teach_miss_approve_endpoint(request: Request):
         return res
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/crawl-trending", status_code=202)
+async def crawl_trending_endpoint(request: Request, background_tasks: BackgroundTasks):
+    """手動或排程觸發社群熱梗雷達（PTT Joke / C_Chat + 巴哈場外）。"""
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    limit = max(1, min(int(body.get("limit", 15)), 50))
+    boards = body.get("boards") or ["Joke", "C_Chat", "baha"]
+    min_push = int(body.get("min_push", 20))
+    sync_mode = bool(body.get("sync", False))
+    from trending_crawler import run_trending_crawl
+
+    if sync_mode:
+        res = await asyncio.to_thread(run_trending_crawl, boards, limit, min_push)
+        _WEB_SEARCH_CACHE.clear()
+        return res
+
+    def _bg():
+        run_trending_crawl(boards=boards, limit=limit, min_push=min_push)
+        _WEB_SEARCH_CACHE.clear()
+
+    background_tasks.add_task(_bg)
+    return {"status": "accepted", "message": "已排入背景巡檢 PTT / 巴哈姆特熱梗"}
+
+
+@app.post("/api/distill-video-gif")
+async def distill_video_gif_endpoint(request: Request):
+    """貼上短影音網址，自動依字幕／時間軸切出 1.5~2.5 秒循環 GIF 並索引入庫。"""
+    body = await request.json()
+    video_url = str(body.get("video_url") or body.get("url") or "").strip()
+    max_clips = int(body.get("max_clips", 4))
+    clip_duration = float(body.get("clip_duration", 2.0))
+    if not video_url:
+        raise HTTPException(status_code=400, detail="請提供 video_url")
+    from video_gif_slicer import slice_video_url_to_gifs
+
+    try:
+        res = await asyncio.to_thread(
+            slice_video_url_to_gifs,
+            video_url,
+            max_clips,
+            clip_duration,
+        )
+        _WEB_SEARCH_CACHE.clear()
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"影片切片失敗：{exc}") from exc
 
 
 if __name__ == "__main__":

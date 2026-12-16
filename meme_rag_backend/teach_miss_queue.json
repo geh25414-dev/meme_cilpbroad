@@ -1,0 +1,134 @@
+{
+  "7264efb6d82673db_03c7c0ace395": {
+    "entry_key": "7264efb6d82673db_03c7c0ace395",
+    "media_id": "miss_016dd6eb15e9",
+    "failed_query": "s",
+    "normalized_query": "s",
+    "file_hash": "7264efb6d82673dbe6142e3754f3267f6d39a64478597d0542499310b54eef10",
+    "image_url": "https://wmwqznohaptyuiqkeadw.supabase.co/storage/v1/object/public/memes/teach_miss_pending/miss_1797343736389_331032406.png",
+    "mime_type": "image/png",
+    "category": "",
+    "is_animated": false,
+    "contributors": [
+      "abcd"
+    ],
+    "submission_count": 1,
+    "status": "pending",
+    "is_valid_meme": true,
+    "rejection_reason": "",
+    "canonical_name": "s",
+    "ocr_text": "",
+    "visual_description": "",
+    "scenarios": [],
+    "created_at": "2026-12-15T14:08:57.207843+00:00",
+    "updated_at": "2026-12-15T14:10:02.268575+00:00"
+  },
+  "8c8d67d03084084c_e26c63c060f6": {
+    "entry_key": "8c8d67d03084084c_e26c63c060f6",
+    "media_id": "miss_e1e535d59ded",
+    "failed_query": "金斧頭 藍頭髮",
+    "normalized_query": "金斧頭藍頭髮",
+    "file_hash": "8c8d67d03084084cc7f14a8b4ddbf7aead07ee2d931f69740ad4e2c00587147f",
+    "image_url": "https://wmwqznohaptyuiqkeadw.supabase.co/storage/v1/object/public/memes/teach_miss_pending/miss_1797343950097_636597651.png",
+    "mime_type": "image/png",
+    "category": "",
+    "is_animated": false,
+    "contributors": [
+      "1234"
+    ],
+    "submission_count": 1,
+    "status": "pending",
+    "is_valid_meme": true,
+    "rejection_reason": "",
+    "canonical_name": "金斧頭 藍頭髮",
+    "ocr_text": "",
+    "visual_description": "",
+    "scenarios": [],
+    "created_at": "2026-12-15T14:13:08.019372+00:00",
+    "updated_at": "2026-12-15T14:14:11.097729+00:00"
+  },
+  "daccf86983def7a2_5d41402abc4b": {
+    "entry_key": "daccf86983def7a2_5d41402abc4b",
+    "media_id": "miss_82614df6b5e1",
+    "failed_query": "hello",
+    "normalized_query": "hello",
+    "file_hash": "daccf86983def7a246a20803f6fd0b37ed72cf9ae492419909acf4609241e2b6",
+    "image_url": "https://wmwqznohaptyuiqkeadw.supabase.co/storage/v1/object/public/memes/teach_miss_pending/miss_1797344227944_150804507.png",
+    "mime_type": "image/png",
+    "category": "",
+    "is_animated": false,
+    "contributors": [
+      "abcd"
+    ],
+    "submission_count": 1,
+    "status": "pending",
+    "is_valid_meme": true,
+    "rejection_reason": "",
+    "canonical_name": "Awkward Seal",
+    "ocr_text": "HELLO, IT'S ME...",
+    "visual_description": "一張海豹特寫照片，海豹雙眼睜大向上微看，脖子緊縮擠出多層皮肉皺褶，表情極為尷尬與不安。圖片上方寫著「HELLO,」，下方寫著「IT'S ME...」。",
+    "scenarios": [
+      "尷尬地主動向久未聯絡的人傳訊息開頭時",
+      "出錯後硬著頭皮跟主管或朋友自首認錯時",
+      "在群組氣氛冰冷或尷尬時試圖開口講話時",
+      "發現自己就是被大家抱怨的那個始作俑者時",
+      "想打破對話僵局但又覺得非常不自在時"
+    ],
+    "created_at": "2026-12-15T14:17:45.829929+00:00",
+    "updated_at": "2026-12-15T14:17:53.836643+00:00"
+  },
+  "6ed28910e00c741e_7adfdd7cec9b": {
+    "entry_key": "6ed28910e00c741e_7adfdd7cec9b",
+    "media_id": "miss_b2175234539b",
+    "failed_query": "憤怒鳥鑽石",
+    "normalized_query": "憤怒鳥鑽石",
+    "file_hash": "6ed28910e00c741e499e9ccaf45af0b028272660be8ff2050d5c76adddc24237",
+    "image_url": "https://wmwqznohaptyuiqkeadw.supabase.co/storage/v1/object/public/memes/teach_miss_pending/miss_1797345766757_510704865.png",
+    "mime_type": "image/png",
+    "category": "",
+    "is_animated": false,
+    "contributors": [
+      "abcd"
+    ],
+    "submission_count": 1,
+    "status": "pending",
+    "is_valid_meme": true,
+    "rejection_reason": "",
+    "canonical_name": "憤怒鳥鑽石",
+    "ocr_text": "",
+    "visual_description": "",
+    "scenarios": [],
+    "created_at": "2026-12-15T14:42:47.568520+00:00",
+    "updated_at": "2026-12-15T14:42:54.853864+00:00"
+  },
+  "47a4c7a6897af111_c3ec7cf8adda": {
+    "entry_key": "47a4c7a6897af111_c3ec7cf8adda",
+    "media_id": "miss_63e15dcc1856",
+    "failed_query": "太刀俠",
+    "normalized_query": "太刀俠",
+    "file_hash": "47a4c7a6897af111a85b02573f82396b099a54df9bb0bced0bb09a2b6fb888a3",
+    "image_url": "https://wmwqznohaptyuiqkeadw.supabase.co/storage/v1/object/public/memes/teach_miss_pending/miss_1797347630625_456861583.png",
+    "mime_type": "image/png",
+    "category": "",
+    "is_animated": false,
+    "contributors": [
+      "Jay"
+    ],
+    "submission_count": 1,
+    "status": "pending",
+    "is_valid_meme": true,
+    "rejection_reason": "",
+    "canonical_name": "太刀俠",
+    "ocr_text": "气刃如斯，旋转，跳跃，我闭着眼。登龙神剑，一刀两断。见切如风，从来不猫。娴熟翻转，自信收刀，一气呵成，帅到妈爆。怎么帅，怎么穿，哪把帅，拿哪把。猫是一下子的事，帅是一辈子的事。你强你能强一辈子？！我帅我能帅一辈子！！极致升刃，自信转身，挖个鼻屎都充满了人格魅力。",
+    "visual_description": "圖片中央為一名手持巨大太刀、戴著眼罩並留著鬍子的男性角色線條漫畫插圖，四周環繞著許多關於太刀玩家技巧與自戀帥氣宣言的紅黑字體標語。",
+    "scenarios": [
+      "當自己在遊戲中打出超帥的操作時，發這張圖來自我吹捧",
+      "朋友在遊戲裡瘋狂貓車（死亡）但嘴硬裝帥時，傳這張圖吐槽對方",
+      "群組裡有人開始吹噓自己有多強、有多帥時，發這張圖來調侃",
+      "當你想表達自己不管做什麼事都散發著自信與帥氣時",
+      "魔物獵人玩家交流時用來笑稱太刀俠浪漫至上的心態"
+    ],
+    "created_at": "2026-12-15T15:13:50.996548+00:00",
+    "updated_at": "2026-12-15T15:13:53.555780+00:00"
+  }
+}

@@ -117,6 +117,9 @@ class _HomeScreenState extends State<HomeScreen>
   // =========================================================================
   // 請在系統設定介面手動輸入你的 Gemini API Key（不將預設 Key 編譯進正式版執行檔）
   static const String _geminiApiKey = '';
+  static const MethodChannel _sniperChannel =
+      MethodChannel('com.memecilpbroad/native_sniper');
+  bool _sniperDialogOpen = false;
   static const String _defaultRagBaseUrl = String.fromEnvironment(
     'RAG_BASE_URL',
     defaultValue: 'http://127.0.0.1:8000',
@@ -129,6 +132,7 @@ class _HomeScreenState extends State<HomeScreen>
   String _aiExpandedHint = '';
   bool _isAiSearching = false;
   bool _enableWebAiSearch = true;
+  bool _preferPrivateLibrary = true;
   String _webAiStatusHint = '';
   final Map<String, String> _webAiMatchReasons = {};
   final Map<String, String> _webThumbnailUrls = {};
@@ -137,6 +141,7 @@ class _HomeScreenState extends State<HomeScreen>
   final Set<String> _autoIngestedUrls = {};
   bool _isRagConnected = false;
   bool _isRagWarmingUp = false;
+  int _healthConsecutiveFailures = 0;
   final Map<String, String> _mediaDistillStates = {};
   final Map<String, String> _mediaDistillSummaries = {};
   bool _isTeachingMiss = false;
@@ -197,13 +202,38 @@ class _HomeScreenState extends State<HomeScreen>
       onExitRequested: () async {
         _clearTempRelayFolderSync();
         _clearTeachMissTempFolderSync();
-        await _forceLogoutOnExit();
         _cleanupLocalBackendSync();
         return AppExitResponse.exit;
       },
     );
 
-    unawaited(_ensureLocalBackendRunning());
+    unawaited(_initBackendStartup());
+
+    if (Platform.isWindows) {
+      _sniperChannel.setMethodCallHandler((call) async {
+        if (call.method == 'onSniperTriggered' && mounted) {
+          final args = Map<String, dynamic>.from(call.arguments as Map? ?? {});
+          final ocrText = (args['ocrText'] ?? '').toString().trim();
+          final processName = (args['processName'] ?? '').toString().trim();
+          unawaited(_showSniperQuickPickDialog(ocrText, processName));
+        }
+      });
+      Future.delayed(const Duration(seconds: 2), () async {
+        try {
+          final ok =
+              await _sniperChannel.invokeMethod<bool>('isHotkeyRegistered');
+          if (ok == false && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                    '⚠️ 全域熱鍵 Alt+Q 可能已被其他軟體佔用，仍可點右上角 ⚡ 按鈕觸發讀心推薦'),
+                duration: Duration(seconds: 4),
+              ),
+            );
+          }
+        } catch (_) {}
+      });
+    }
 
     _tabController = TabController(length: 4, vsync: this);
     _tabController.addListener(() {
@@ -212,8 +242,6 @@ class _HomeScreenState extends State<HomeScreen>
     });
 
     _loadLocalAccounts();
-    unawaited(_loadSavedApiKeys());
-    unawaited(_checkMemeRagHealth());
     _ragHealthTimer = Timer.periodic(
       const Duration(seconds: 12),
       (_) => unawaited(_checkMemeRagHealth()),
@@ -258,6 +286,17 @@ class _HomeScreenState extends State<HomeScreen>
       _clearTempRelayFolderSync();
       _clearTeachMissTempFolderSync();
       _cleanupLocalBackendSync();
+    }
+  }
+
+  Future<void> _initBackendStartup() async {
+    await _loadSavedApiKeys();
+    final isLocalTarget = _ragBaseUrl.contains('127.0.0.1') ||
+        _ragBaseUrl.contains('localhost');
+    if (isLocalTarget) {
+      await _ensureLocalBackendRunning();
+    } else {
+      await _checkMemeRagHealth();
     }
   }
 
@@ -328,14 +367,6 @@ class _HomeScreenState extends State<HomeScreen>
     _backendProcess = null;
     try {
       Process.runSync('taskkill', ['/F', '/T', '/PID', '${proc.pid}']);
-    } catch (_) {}
-  }
-
-  Future<void> _forceLogoutOnExit() async {
-    try {
-      _currentUserAccount = null;
-      _myNotebookItems = [];
-      await _saveLocalAccounts();
     } catch (_) {}
   }
 
@@ -1122,24 +1153,63 @@ String _lastGeminiError = '';
     final accCtrl = TextEditingController();
     final passCtrl = TextEditingController();
     bool isRegisterMode = _registeredAccounts.isEmpty;
+    String dialogError = '';
+
+    Future<void> submitAuth(
+        StateSetter setDialogState, BuildContext ctx) async {
+      final acc = accCtrl.text.trim();
+      final pass = passCtrl.text.trim();
+
+      if (acc.isEmpty || pass.length < 4) {
+        setDialogState(() => dialogError = '⚠️ 請輸入帳號名稱與至少 4 碼密碼！');
+        return;
+      }
+
+      if (isRegisterMode) {
+        if (_registeredAccounts.containsKey(acc)) {
+          setDialogState(() => dialogError = '⚠️ 此帳號已存在，請直接切換登入！');
+          return;
+        }
+        _registeredAccounts[acc] = pass;
+      } else {
+        if (!_registeredAccounts.containsKey(acc)) {
+          setDialogState(() => dialogError = '⚠️ 查無此帳號，請先點「註冊新帳號」！');
+          return;
+        }
+        if (_registeredAccounts[acc] != pass) {
+          setDialogState(() => dialogError = '❌ 密碼錯誤！');
+          return;
+        }
+      }
+
+      setState(() => _currentUserAccount = acc);
+      await _saveLocalAccounts();
+      await _loadNotebookForAccount(acc);
+      if (!mounted) return;
+      Navigator.pop(ctx);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('✅ 登入成功！目前使用者：$acc')),
+      );
+    }
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
+        builder: (ctx, setDialogState) => AlertDialog(
           title: Text(isRegisterMode ? '📝 建立新帳號與密碼' : '🔑 帳號密碼登入'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                '不同帳號的小簿子完全獨立，必須輸入正確密碼才能解鎖：',
+                '提示：帳號與小簿子清單儲存在此電腦本機（圖片本體同步至雲端圖床）；關閉軟體會自動保留登入狀態。',
                 style: TextStyle(fontSize: 12, color: Colors.grey),
               ),
               const SizedBox(height: 12),
               TextField(
                 controller: accCtrl,
                 autofocus: true,
+                textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(
                   labelText: '帳號名稱',
                   prefixIcon: Icon(Icons.person),
@@ -1150,16 +1220,28 @@ String _lastGeminiError = '';
               TextField(
                 controller: passCtrl,
                 obscureText: true,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) => submitAuth(setDialogState, ctx),
                 decoration: const InputDecoration(
                   labelText: '密碼（至少 4 碼）',
                   prefixIcon: Icon(Icons.lock),
                   border: OutlineInputBorder(),
                 ),
               ),
+              if (dialogError.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  dialogError,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                ),
+              ],
               const SizedBox(height: 8),
               TextButton(
                 onPressed: () {
-                  setDialogState(() => isRegisterMode = !isRegisterMode);
+                  setDialogState(() {
+                    isRegisterMode = !isRegisterMode;
+                    dialogError = '';
+                  });
                 },
                 child: Text(
                   isRegisterMode ? '已經有帳號了？點此切換登入' : '還沒建立帳號？點此註冊新帳號',
@@ -1174,49 +1256,7 @@ String _lastGeminiError = '';
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () async {
-                final acc = accCtrl.text.trim();
-                final pass = passCtrl.text.trim();
-
-                if (acc.isEmpty || pass.length < 4) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('⚠️ 請輸入帳號名稱與至少 4 碼密碼！')),
-                  );
-                  return;
-                }
-
-                if (isRegisterMode) {
-                  if (_registeredAccounts.containsKey(acc)) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('⚠️ 此帳號已存在，請直接切換登入！')),
-                    );
-                    return;
-                  }
-                  _registeredAccounts[acc] = pass;
-                } else {
-                  if (!_registeredAccounts.containsKey(acc)) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('⚠️ 查無此帳號，請先點「註冊新帳號」！')),
-                    );
-                    return;
-                  }
-                  if (_registeredAccounts[acc] != pass) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('❌ 密碼錯誤！')),
-                    );
-                    return;
-                  }
-                }
-
-                setState(() => _currentUserAccount = acc);
-                await _saveLocalAccounts();
-                await _loadNotebookForAccount(acc);
-                if (!mounted) return;
-                Navigator.pop(ctx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('✅ 登入成功！目前使用者：$acc')),
-                );
-              },
+              onPressed: () => submitAuth(setDialogState, ctx),
               child: Text(isRegisterMode ? '註冊並登入' : '登入'),
             ),
           ],
@@ -1242,6 +1282,7 @@ String _lastGeminiError = '';
           'q': query,
           'type': type,
           'ai_rerank': aiRerank ? 'true' : 'false',
+          'priority': _preferPrivateLibrary ? 'private' : 'web',
         },
       );
       final resp = await http.get(uri).timeout(const Duration(seconds: 40));
@@ -1498,10 +1539,24 @@ String _lastGeminiError = '';
       final q = _searchQuery.trim();
       final catQuery = catToQuery[_selectedAudioCategory] ?? '';
 
-      // 優先透過 MemeRAG 後端 /api/audio/search 抓取（解決 Myinstants API v1 回傳 401 的問題）
+      // 優先合併個人收藏中的本地／雲端音效
+      if (isRefresh) {
+        final qLower = q.toLowerCase();
+        for (final savedAudio in _myNotebookItems.where((e) => e.isAudio)) {
+          if (qLower.isEmpty ||
+              savedAudio.title.toLowerCase().contains(qLower) ||
+              savedAudio.tags.any((t) => t.toLowerCase().contains(qLower))) {
+            if (_loadedAudioIds.add(savedAudio.id)) {
+              _audios.add(savedAudio);
+            }
+          }
+        }
+      }
+
+      // 透過 MemeRAG 後端 /api/sounds/search 即時檢索 Myinstants 公開音效庫（8 秒超時保護）
       bool loadedFromBackend = false;
       try {
-        final backendUri = Uri.parse('$_ragBaseUrl/api/audio/search').replace(
+        final backendUri = Uri.parse('$_ragBaseUrl/api/sounds/search').replace(
           queryParameters: {
             if (q.isNotEmpty) 'q': q,
             if (catQuery.isNotEmpty) 'category': catQuery,
@@ -1516,7 +1571,8 @@ String _lastGeminiError = '';
           for (final item in results) {
             final id = (item['id'] ?? '').toString();
             final name = (item['title'] ?? '').toString();
-            final soundUrl = (item['url'] ?? '').toString();
+            final soundUrl =
+                (item['mp3_url'] ?? item['url'] ?? '').toString();
             if (id.isEmpty ||
                 soundUrl.isEmpty ||
                 _loadedAudioIds.contains(id)) {
@@ -1608,6 +1664,49 @@ String _lastGeminiError = '';
   // =========================================================================
   // 3. 全格式動圖抽取與多標籤收錄
   // =========================================================================
+  Future<ClipboardReader> _readClipboardWithRetry(
+      SystemClipboard clipboard) async {
+    const delays = [80, 140, 220, 320, 450];
+    Object? lastErr;
+    for (int i = 0; i <= delays.length; i++) {
+      try {
+        return await clipboard.read();
+      } catch (e) {
+        lastErr = e;
+        if (i < delays.length) {
+          await Future.delayed(Duration(milliseconds: delays[i]));
+        }
+      }
+    }
+    final errStr = '$lastErr';
+    if (errStr.contains('0x800401D0') || errStr.contains('OpenClipboard')) {
+      throw Exception('剪貼簿正被其他程式（如瀏覽器、截圖工具或遠端桌面）暫時佔用鎖定，請稍候 1 秒再按一次貼上');
+    }
+    throw Exception('$lastErr');
+  }
+
+  Future<void> _writeClipboardWithRetry(
+      SystemClipboard clipboard, DataWriterItem writerItem) async {
+    const delays = [80, 140, 220, 320, 450];
+    Object? lastErr;
+    for (int i = 0; i <= delays.length; i++) {
+      try {
+        await clipboard.write([writerItem]);
+        return;
+      } catch (e) {
+        lastErr = e;
+        if (i < delays.length) {
+          await Future.delayed(Duration(milliseconds: delays[i]));
+        }
+      }
+    }
+    final errStr = '$lastErr';
+    if (errStr.contains('0x800401D0') || errStr.contains('OpenClipboard')) {
+      throw Exception('剪貼簿正被其他程式佔用鎖定，請稍候 1 秒再點擊複製');
+    }
+    throw Exception('$lastErr');
+  }
+
   Future<void> _pasteFromClipboardToNotebook() async {
     if (_currentUserAccount == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1620,7 +1719,7 @@ String _lastGeminiError = '';
     try {
       final clipboard = SystemClipboard.instance;
       if (clipboard == null) throw Exception('不支援剪貼簿讀取');
-      final reader = await clipboard.read();
+      final reader = await _readClipboardWithRetry(clipboard);
 
       // 【第 1 順位】純文字網址
       if (reader.canProvide(Formats.plainText)) {
@@ -2404,7 +2503,7 @@ String _lastGeminiError = '';
         return;
       }
 
-      final reader = await clipboard.read();
+      final reader = await _readClipboardWithRetry(clipboard);
       Uint8List? bytes;
       String mimeType = 'image/png';
       String imageUrl = '';
@@ -2928,34 +3027,47 @@ String _lastGeminiError = '';
           .replaceAll('threads.com', 'threads.net');
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('🔍 正在從 Threads 抽取動圖本體或貼文正片...')),
+        const SnackBar(content: Text('🔍 正在解析 Threads 貼文真實媒體（自動過濾假佔位長片）...')),
       );
 
+      if (_isRagConnected) {
+        final apiUri = Uri.parse('$_ragBaseUrl/api/threads/resolve')
+            .replace(queryParameters: {'url': cleanUrl});
+        final apiResp =
+            await http.get(apiUri).timeout(const Duration(seconds: 8));
+        if (apiResp.statusCode == 200) {
+          final data = jsonDecode(utf8.decode(apiResp.bodyBytes));
+          final mediaUrl = (data['media_url'] ?? '').toString();
+          final isAnim = data['is_animated'] == true;
+          if (mediaUrl.startsWith('http')) {
+            await _saveCloudUrlToNotebook(
+              mediaUrl,
+              isAnim ? 'Threads 短片動圖' : 'Threads 貼文圖片',
+              isAudio: false,
+              isAnimated: isAnim,
+            );
+            return;
+          }
+        } else {
+          final errData = jsonDecode(utf8.decode(apiResp.bodyBytes));
+          throw Exception(errData['detail'] ?? 'Threads 解析失敗');
+        }
+      }
+
       final resp = await http.get(Uri.parse(cleanUrl), headers: {
-        'User-Agent': 'facebookexternalhit/1.1',
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Accept-Language': 'zh-TW,zh;q=0.9',
-      }).timeout(const Duration(seconds: 10));
+      }).timeout(const Duration(seconds: 8));
 
       if (resp.statusCode != 200) throw Exception('無法讀取貼文 (${resp.statusCode})');
       final html = utf8.decode(resp.bodyBytes, allowMalformed: true);
 
       String? extractedVideoUrl;
-      final mp4Regex = RegExp(
-          r'https:\\?/\\?/[^"\s<>]+?(?:cdninstagram\.com|fbcdn\.net)[^"\s<>]+?\.mp4(?:[^"\s<>]*)');
-      final mp4Match = mp4Regex.firstMatch(html);
-      if (mp4Match != null) {
-        extractedVideoUrl = mp4Match
-            .group(0)
-            ?.replaceAll(r'\/', '/')
-            .replaceAll(r'\u0026', '&')
-            .replaceAll('&amp;', '&');
-      }
-      if (extractedVideoUrl == null) {
-        final ogVid = RegExp(
-                r'property="og:video(?::secure_url)?"\s+content="([^"]+)"')
-            .firstMatch(html);
-        extractedVideoUrl = ogVid?.group(1)?.replaceAll('&amp;', '&');
-      }
+      final ogVid = RegExp(
+              r'property="og:video(?::secure_url)?"\s+content="([^"]+)"')
+          .firstMatch(html);
+      extractedVideoUrl = ogVid?.group(1)?.replaceAll('&amp;', '&');
 
       if (extractedVideoUrl != null && extractedVideoUrl.startsWith('http')) {
         await _saveCloudUrlToNotebook(
@@ -3058,12 +3170,14 @@ String _lastGeminiError = '';
       return;
     }
 
-    final exists = _myNotebookItems.any((e) => e.url == item.url);
+    final exists = _myNotebookItems.any((e) =>
+        e.url == item.url || e.id == item.id || e.fullUrl == item.url);
     final bool isAnim = item.isAnimated || _detectAnimatedByUrl(item.url);
 
     setState(() {
       if (exists) {
-        _myNotebookItems.removeWhere((e) => e.url == item.url);
+        _myNotebookItems.removeWhere((e) =>
+            e.url == item.url || e.id == item.id || e.fullUrl == item.url);
       } else {
         _myNotebookItems.insert(
           0,
@@ -3071,6 +3185,7 @@ String _lastGeminiError = '';
             id: item.id,
             title: item.title,
             url: item.url,
+            fullUrl: item.url,
             sourceName: item.sourceName,
             tags: item.tags.isEmpty ? [item.sourceName] : item.tags,
             isLocalFile: false,
@@ -3082,16 +3197,98 @@ String _lastGeminiError = '';
     });
     await _saveCurrentAccountNotebook();
 
+    final favQuery = _searchQuery.trim();
+    if (favQuery.isNotEmpty) {
+      unawaited(_sendFavoriteTrainingFeedback(
+        query: favQuery,
+        item: item,
+        isPositive: !exists,
+      ));
+    }
+
     if (!exists && !item.isAudio && !item.url.toLowerCase().contains('.mp4')) {
       unawaited(() async {
         try {
-          final resp = await http
-              .get(Uri.parse(item.url))
-              .timeout(const Duration(seconds: 8));
-          if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
-            _enrichNotebookItemWithGeminiVision(
-                item.id, resp.bodyBytes, isAnim ? 'image/gif' : 'image/png');
+          Uint8List? bytes;
+          String mime = isAnim ? 'image/gif' : 'image/png';
+          String ext = isAnim ? 'gif' : 'png';
+
+          final urlsToTry = <String>[
+            if ((item.fullUrl ?? '').isNotEmpty) item.fullUrl!,
+            item.url,
+            _buildProxiedImageUrl(item.fullUrl ?? item.url),
+            if ((item.thumbnailUrl ?? '').isNotEmpty)
+              _buildProxiedImageUrl(item.thumbnailUrl!),
+          ];
+          for (final u in urlsToTry) {
+            if (!u.startsWith('http')) continue;
+            try {
+              final resp = await http
+                  .get(Uri.parse(u))
+                  .timeout(const Duration(seconds: 10));
+              if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
+                bytes = resp.bodyBytes;
+                final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+                if (ct.contains('gif') || _isStandardGifBytes(bytes)) {
+                  mime = 'image/gif';
+                  ext = 'gif';
+                } else if (ct.contains('webp')) {
+                  mime = 'image/webp';
+                  ext = 'webp';
+                } else if (ct.contains('jpeg') || ct.contains('jpg')) {
+                  mime = 'image/jpeg';
+                  ext = 'jpg';
+                } else {
+                  mime = 'image/png';
+                  ext = 'png';
+                }
+                break;
+              }
+            } catch (_) {}
           }
+
+          if (bytes == null || bytes.isEmpty) return;
+
+          // 直接上傳至 Supabase Storage，避免小簿子依賴不穩定的外部防盜連網址
+          final safeId = item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+          final fileName =
+              '${_currentUserAccount}_${DateTime.now().millisecondsSinceEpoch}_$safeId.$ext';
+          final supaUrl = await _uploadBytesToSupabase(bytes, fileName, mime);
+          final finalUrl =
+              (supaUrl != null && supaUrl.isNotEmpty) ? supaUrl : item.url;
+          final bool finalAnim = isAnim || ext == 'gif' || ext == 'webp';
+
+          if (mounted && supaUrl != null && supaUrl.isNotEmpty) {
+            final idx = _myNotebookItems.indexWhere(
+                (e) => e.id == item.id || e.url == item.url);
+            if (idx != -1) {
+              final old = _myNotebookItems[idx];
+              setState(() {
+                _myNotebookItems[idx] = MediaItem(
+                  id: old.id,
+                  title: old.title,
+                  url: finalUrl,
+                  fullUrl: item.url,
+                  sourceName:
+                      finalAnim ? 'Supabase 雲端動圖' : 'Supabase 雲端媒體',
+                  tags: old.tags,
+                  isLocalFile: false,
+                  isAudio: old.isAudio,
+                  isAnimated: finalAnim,
+                );
+              });
+              await _saveCurrentAccountNotebook();
+            }
+          }
+
+          _enrichNotebookItemWithGeminiVision(item.id, bytes, mime);
+          unawaited(_triggerReverseImageDistillInBackground(
+            item.id,
+            bytes,
+            mime,
+            '${item.title} ${item.tags.join(" ")}'.trim(),
+            publicUrl: finalUrl,
+          ));
         } catch (_) {}
       }());
     }
@@ -3171,7 +3368,19 @@ String _lastGeminiError = '';
         await gifFile.writeAsBytes(gifBytes);
         return gifFile;
       } else {
-        await cachedFile.writeAsBytes(rawBytes);
+        Uint8List outBytes = rawBytes;
+        final isPngHeader = rawBytes.length >= 4 &&
+            rawBytes[0] == 0x89 &&
+            rawBytes[1] == 0x50 &&
+            rawBytes[2] == 0x4E &&
+            rawBytes[3] == 0x47;
+        if (!isPngHeader) {
+          final decoded = img.decodeImage(rawBytes);
+          if (decoded != null) {
+            outBytes = Uint8List.fromList(img.encodePng(decoded));
+          }
+        }
+        await cachedFile.writeAsBytes(outBytes);
         return cachedFile;
       }
     } else {
@@ -3246,7 +3455,19 @@ String _lastGeminiError = '';
         await gifFile.writeAsBytes(gifBytes);
         return gifFile;
       } else {
-        await cachedFile.writeAsBytes(rawBytes);
+        Uint8List outBytes = rawBytes;
+        final isPngHeader = rawBytes.length >= 4 &&
+            rawBytes[0] == 0x89 &&
+            rawBytes[1] == 0x50 &&
+            rawBytes[2] == 0x4E &&
+            rawBytes[3] == 0x47;
+        if (!isPngHeader) {
+          final decoded = img.decodeImage(rawBytes);
+          if (decoded != null) {
+            outBytes = Uint8List.fromList(img.encodePng(decoded));
+          }
+        }
+        await cachedFile.writeAsBytes(outBytes);
         return cachedFile;
       }
     }
@@ -3306,7 +3527,7 @@ String _lastGeminiError = '';
 
       final writerItem = DataWriterItem();
       writerItem.add(Formats.fileUri(Uri.file(targetFile.path)));
-      await clipboard.write([writerItem]);
+      await _writeClipboardWithRetry(clipboard, writerItem);
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -3323,6 +3544,546 @@ String _lastGeminiError = '';
           .showSnackBar(SnackBar(content: Text('⚠️ 處理失敗：$e')));
     } finally {
       if (mounted) setState(() => _isProcessing = false);
+    }
+  }
+
+  Future<void> _copyAudioAsMp4ToClipboard(MediaItem audio) async {
+    if (_isProcessing) return;
+    if (!_isRagConnected) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('⚠️ 轉為有聲 MP4 需連線 MemeRAG 後端，請檢查右上角 ⚙️')),
+      );
+      return;
+    }
+    setState(() => _isProcessing = true);
+    try {
+      final clipboard = SystemClipboard.instance;
+      if (clipboard == null) throw Exception('此裝置不支援系統剪貼簿');
+
+      final payload = <String, dynamic>{
+        'title': audio.title,
+        'max_duration': 15,
+      };
+      if (audio.isLocalFile) {
+        final localBytes = await File(audio.url).readAsBytes();
+        payload['audio_base64'] = base64Encode(localBytes);
+      } else {
+        payload['audio_url'] = audio.url;
+      }
+
+      final resp = await http
+          .post(
+            Uri.parse('$_ragBaseUrl/api/sounds/to-mp4'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) {
+        throw Exception('MP4 合成失敗 (${resp.statusCode})');
+      }
+
+      final tempRoot = await getTemporaryDirectory();
+      final relayDir = Directory('${tempRoot.path}/meme_clipboard_relay');
+      if (!await relayDir.exists()) {
+        await relayDir.create(recursive: true);
+      }
+      final safeKey = audio.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final mp4File = File('${relayDir.path}/sound_$safeKey.mp4');
+      await mp4File.writeAsBytes(resp.bodyBytes);
+
+      final writerItem = DataWriterItem();
+      writerItem.add(Formats.fileUri(Uri.file(mp4File.path)));
+      await _writeClipboardWithRetry(clipboard, writerItem);
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('✅ 已轉為有聲 MP4 短片！可直接貼到 LINE / IG / Messenger 播放'),
+          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 3),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('⚠️ 轉檔失敗：$e')));
+    } finally {
+      if (mounted) setState(() => _isProcessing = false);
+    }
+  }
+
+  Future<void> _adaptiveCopyAndAutoPaste(
+      MediaItem item, String processName) async {
+    final procLower = processName.toLowerCase();
+    final clipboard = SystemClipboard.instance;
+    if (clipboard == null) return;
+
+    try {
+      final writerItem = DataWriterItem();
+      final isPublicHttp = item.url.startsWith('http') &&
+          !item.url.contains('127.0.0.1') &&
+          !item.url.contains('/api/');
+
+      if (procLower.contains('discord') && item.isAnimated && isPublicHttp) {
+        writerItem.add(Formats.plainText(item.url));
+      } else if (procLower.contains('line') && !item.isAnimated) {
+        final targetFile = await _prepareRelayFileForDrag(item);
+        final rawBytes = await targetFile.readAsBytes();
+        final decoded = img.decodeImage(rawBytes);
+        if (decoded != null) {
+          final pngBytes = Uint8List.fromList(img.encodePng(decoded));
+          writerItem.add(Formats.png(pngBytes));
+        } else {
+          writerItem.add(Formats.fileUri(Uri.file(targetFile.path)));
+        }
+      } else {
+        final targetFile = await _prepareRelayFileForDrag(item);
+        writerItem.add(Formats.fileUri(Uri.file(targetFile.path)));
+      }
+
+      await _writeClipboardWithRetry(clipboard, writerItem);
+      if (Platform.isWindows) {
+        await _sniperChannel
+            .invokeMethod('pasteToTarget', {'minimizeSelf': true});
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('自動貼上失敗：$e')));
+    }
+  }
+
+  Future<void> _showSniperQuickPickDialog(
+      String initialOcr, String processName) async {
+    if (_sniperDialogOpen || !mounted) return;
+    _sniperDialogOpen = true;
+
+    final ocrController = TextEditingController(
+      text: initialOcr.replaceAll('\n', ' ').trim(),
+    );
+    String selectedStance = '';
+    List<MediaItem> quickHits = [];
+    bool loading = true;
+    bool initialized = false;
+    String searchError = '';
+
+    Future<void> runQuickSearch(StateSetter setLocalState) async {
+      final base = ocrController.text.trim();
+      final q = selectedStance.isEmpty
+          ? base
+          : (base.isEmpty ? selectedStance : '$base $selectedStance');
+      if (q.isEmpty) {
+        setLocalState(() {
+          quickHits = [];
+          loading = false;
+          searchError = '';
+        });
+        return;
+      }
+      setLocalState(() {
+        loading = true;
+        searchError = '';
+      });
+      try {
+        final tempHits = <MediaItem>[];
+        final tempIds = <String>{};
+        final ok = await _fetchFromBackendWebSearch(
+          query: q,
+          type: 'all',
+          aiRerank: _enableWebAiSearch,
+          targetList: tempHits,
+          loadedIds: tempIds,
+          maxLimit: 4,
+        );
+        setLocalState(() {
+          quickHits = tempHits.take(4).toList();
+          loading = false;
+          if (!ok && quickHits.isEmpty) {
+            searchError = '後端尚未連線或搜尋逾時，請確認右上角 ⚙️ 伺服器網址';
+          }
+        });
+      } catch (_) {
+        setLocalState(() {
+          loading = false;
+          searchError = '連線失敗，請檢查 MemeRAG 伺服器狀態';
+        });
+      }
+    }
+
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) {
+          return StatefulBuilder(
+            builder: (ctx, setLocalState) {
+              if (!initialized) {
+                initialized = true;
+                Future.microtask(() => runQuickSearch(setLocalState));
+              }
+              final appLabel = processName.isEmpty
+                  ? '目前視窗'
+                  : processName.replaceAll('.exe', '');
+              return AlertDialog(
+                title: Row(
+                  children: [
+                    const Icon(Icons.bolt_rounded,
+                        color: Colors.cyanAccent, size: 20),
+                    const SizedBox(width: 6),
+                    const Text('Alt+Q 讀心推薦', style: TextStyle(fontSize: 16)),
+                    const Spacer(),
+                    Chip(
+                      label: Text('目標：$appLabel',
+                          style: const TextStyle(fontSize: 11)),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+                content: SizedBox(
+                  width: 500,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: ocrController,
+                        maxLines: 1,
+                        textInputAction: TextInputAction.search,
+                        style: const TextStyle(fontSize: 13),
+                        decoration: InputDecoration(
+                          labelText: '偵測到的聊天室文字（可微調後按 Enter 重搜）',
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                          suffixIcon: IconButton(
+                            icon: const Icon(Icons.search, size: 18),
+                            onPressed: () => runQuickSearch(setLocalState),
+                          ),
+                        ),
+                        onSubmitted: (_) => runQuickSearch(setLocalState),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        children: [
+                          for (final stance in [
+                            ('', '原句直搜'),
+                            ('反諷 嗆回去', '嗆回去'),
+                            ('敷衍 哈哈', '敷衍'),
+                            ('安慰 拍拍', '安慰'),
+                          ])
+                            ChoiceChip(
+                              label: Text(stance.$2,
+                                  style: const TextStyle(fontSize: 12)),
+                              selected: selectedStance == stance.$1,
+                              visualDensity: VisualDensity.compact,
+                              onSelected: (_) {
+                                selectedStance = stance.$1;
+                                runQuickSearch(setLocalState);
+                              },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (loading)
+                        const SizedBox(
+                          height: 220,
+                          child: Center(child: CircularProgressIndicator()),
+                        )
+                      else if (searchError.isNotEmpty)
+                        SizedBox(
+                          height: 140,
+                          child: Center(
+                            child: Text(
+                              searchError,
+                              style: const TextStyle(color: Colors.orangeAccent),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        )
+                      else if (quickHits.isEmpty)
+                        const SizedBox(
+                          height: 140,
+                          child: Center(
+                            child: Text('未偵測到對話文字，請上方輸入關鍵字或選擇情緒立場'),
+                          ),
+                        )
+                      else
+                        SizedBox(
+                          height: 280,
+                          child: GridView.builder(
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 2,
+                              crossAxisSpacing: 8,
+                              mainAxisSpacing: 8,
+                              childAspectRatio: 1.35,
+                            ),
+                            itemCount: quickHits.length,
+                            itemBuilder: (_, idx) {
+                              final item = quickHits[idx];
+                              final rawThumb = item.thumbnailUrl ?? item.url;
+                              final imgSrc = rawThumb.startsWith('/')
+                                  ? '$_ragBaseUrl$rawThumb'
+                                  : (_isRagConnected &&
+                                          rawThumb.startsWith('http')
+                                      ? _buildProxiedImageUrl(rawThumb)
+                                      : rawThumb);
+                              return InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () async {
+                                  Navigator.of(ctx).pop();
+                                  await _adaptiveCopyAndAutoPaste(
+                                      item, processName);
+                                },
+                                child: Container(
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                        color: Colors.cyanAccent
+                                            .withValues(alpha: 0.4)),
+                                  ),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Image.network(
+                                        imgSrc,
+                                        fit: BoxFit.cover,
+                                        cacheWidth: 320,
+                                        errorBuilder: (_, __, ___) =>
+                                            const Center(
+                                                child: Icon(Icons.broken_image)),
+                                      ),
+                                      if (item.isAnimated)
+                                        Positioned(
+                                          top: 6,
+                                          left: 6,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 5, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black87,
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: const Text(
+                                              'GIF',
+                                              style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Colors.cyanAccent),
+                                            ),
+                                          ),
+                                        ),
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                        child: Container(
+                                          color: Colors.black54,
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 6, vertical: 3),
+                                          child: Text(
+                                            item.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                                fontSize: 11,
+                                                color: Colors.white),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Text('取消'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      _sniperDialogOpen = false;
+      ocrController.dispose();
+    }
+  }
+
+  Future<void> _showVideoToGifDialog() async {
+    if (!_isRagConnected) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('⚠️ MemeRAG 尚未連線，請先點右上角 ⚙️ 確認後端網址'),
+          ),
+        );
+      }
+      return;
+    }
+    final urlCtrl = TextEditingController();
+    bool running = false;
+    String statusMsg = '';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setLocalState) {
+            return AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.movie_creation_outlined,
+                      color: Colors.pinkAccent, size: 20),
+                  SizedBox(width: 8),
+                  Text('短影音一鍵切 GIF 動圖庫', style: TextStyle(fontSize: 16)),
+                ],
+              ),
+              content: SizedBox(
+                width: 440,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: urlCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '貼上 YouTube / Shorts / B站影片網址',
+                        hintText: 'https://www.youtube.com/shorts/...',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (running)
+                      const Row(
+                        children: [
+                          SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2)),
+                          SizedBox(width: 10),
+                          Expanded(
+                              child: Text('後端正在下載、依字幕切片並燒錄字幕入庫（約 15～45 秒）...',
+                                  style: TextStyle(fontSize: 12))),
+                        ],
+                      )
+                    else if (statusMsg.isNotEmpty)
+                      Text(statusMsg, style: const TextStyle(fontSize: 12)),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: running ? null : () => Navigator.of(ctx).pop(),
+                  child: const Text('關閉'),
+                ),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.auto_awesome, size: 16),
+                  label: const Text('開始切片並入庫'),
+                  onPressed: running
+                      ? null
+                      : () async {
+                          final u = urlCtrl.text.trim();
+                          if (u.isEmpty) return;
+                          setLocalState(() {
+                            running = true;
+                            statusMsg = '';
+                          });
+                          try {
+                            final resp = await http
+                                .post(
+                                  Uri.parse(
+                                      '$_ragBaseUrl/api/distill-video-gif'),
+                                  headers: {
+                                    'Content-Type': 'application/json'
+                                  },
+                                  body: jsonEncode({
+                                    'video_url': u,
+                                    'max_clips': 4,
+                                    'clip_duration': 2.0,
+                                  }),
+                                )
+                                .timeout(const Duration(seconds: 90));
+                            if (resp.statusCode == 200) {
+                              final data = jsonDecode(resp.body)
+                                  as Map<String, dynamic>;
+                              final count = data['clips_count'] ?? 0;
+                              final title = data['video_title'] ?? '';
+                              setLocalState(() {
+                                running = false;
+                                statusMsg =
+                                    '✅ 已從《$title》切出 $count 張字幕循環 GIF 並寫入知識庫！';
+                              });
+                            } else {
+                              setLocalState(() {
+                                running = false;
+                                statusMsg =
+                                    '❌ 失敗 (${resp.statusCode})：${resp.body}';
+                              });
+                            }
+                          } catch (e) {
+                            setLocalState(() {
+                              running = false;
+                              statusMsg = '❌ 錯誤：$e';
+                            });
+                          }
+                        },
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    urlCtrl.dispose();
+  }
+
+  Future<void> _triggerTrendingCrawl() async {
+    if (!_isRagConnected) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('⚠️ MemeRAG 尚未連線，請先點右上角 ⚙️ 確認後端網址'),
+          ),
+        );
+      }
+      return;
+    }
+    try {
+      final resp = await http
+          .post(
+            Uri.parse('$_ragBaseUrl/api/admin/crawl-trending'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'limit': 12}),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (!mounted) return;
+      if (resp.statusCode == 202 || resp.statusCode == 200) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('🔥 已啟動 PTT / 巴哈姆特熱梗雷達，新梗正在背景自動解析入庫！'),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('熱梗巡檢回傳 ${resp.statusCode}')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('無法觸發熱梗巡檢：$e')));
     }
   }
 
@@ -3426,7 +4187,7 @@ String _lastGeminiError = '';
                           ? '正在啟動本地 MemeRAG 向量引擎（載入模型中，請稍候）...'
                           : '尚未偵測到 $_ragBaseUrl 後端服務，點擊重試連線'),
                   child: InkWell(
-                    onTap: () => unawaited(_checkMemeRagHealth()),
+                    onTap: _showHealthDiagnosticsDialog,
                     borderRadius: BorderRadius.circular(16),
                     child: Container(
                       padding: EdgeInsets.symmetric(
@@ -3548,6 +4309,38 @@ String _lastGeminiError = '';
                       onPressed: () => _clearTempRelayFolder(silent: false),
                     ),
                     IconButton(
+                      icon: const Icon(Icons.bolt_rounded,
+                          size: 19, color: Colors.cyanAccent),
+                      tooltip: '讀心推圖 (全域熱鍵 Alt+Q)',
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      onPressed: () {
+                        if (Platform.isWindows) {
+                          unawaited(
+                              _sniperChannel.invokeMethod('triggerCapture'));
+                        }
+                      },
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.movie_creation_outlined,
+                          size: 19, color: Colors.pinkAccent),
+                      tooltip: '貼上短影音網址一鍵切 GIF',
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      onPressed: _showVideoToGifDialog,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.local_fire_department_rounded,
+                          size: 19, color: Colors.deepOrangeAccent),
+                      tooltip: '立即巡檢 PTT / 巴哈今日熱梗',
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      onPressed: _triggerTrendingCrawl,
+                    ),
+                    IconButton(
                       icon: const Icon(Icons.settings, size: 19),
                       tooltip: 'API Key 設定 (Gemini / GIPHY)',
                       padding: EdgeInsets.zero,
@@ -3586,6 +4379,29 @@ String _lastGeminiError = '';
                         _currentUserAccount ?? '帳號密碼登入',
                         style: const TextStyle(fontSize: 12),
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.bolt_rounded,
+                          color: Colors.cyanAccent),
+                      tooltip: '讀心推圖 (全域熱鍵 Alt+Q)',
+                      onPressed: () {
+                        if (Platform.isWindows) {
+                          unawaited(
+                              _sniperChannel.invokeMethod('triggerCapture'));
+                        }
+                      },
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.movie_creation_outlined,
+                          color: Colors.pinkAccent),
+                      tooltip: '貼上短影音網址一鍵切 GIF',
+                      onPressed: _showVideoToGifDialog,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.local_fire_department_rounded,
+                          color: Colors.deepOrangeAccent),
+                      tooltip: '立即巡檢 PTT / 巴哈今日熱梗',
+                      onPressed: _triggerTrendingCrawl,
                     ),
                     IconButton(
                       icon: const Icon(Icons.refresh),
@@ -3699,6 +4515,45 @@ String _lastGeminiError = '';
                           selected: _enableWebAiSearch,
                           onSelected: (val) {
                             setState(() => _enableWebAiSearch = val);
+                            if (_searchQuery.trim().isNotEmpty) {
+                              _triggerKeywordFetch();
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Tooltip(
+                        message: _preferPrivateLibrary
+                            ? '目前：私有圖庫優先（海綿寶寶 / 截圖庫 / 補圖學習 / CLIP 優先，點擊切換為網路圖優先）'
+                            : '目前：網路圖優先（Google / GIPHY 網路搜尋優先，點擊切換為私有圖庫優先）',
+                        child: ActionChip(
+                          visualDensity: isCompact
+                              ? VisualDensity.compact
+                              : VisualDensity.standard,
+                          padding: isCompact
+                              ? const EdgeInsets.symmetric(horizontal: 4)
+                              : null,
+                          avatar: Icon(
+                            _preferPrivateLibrary
+                                ? Icons.collections_bookmark_rounded
+                                : Icons.public_rounded,
+                            size: isCompact ? 14 : 16,
+                            color: _preferPrivateLibrary
+                                ? Colors.amberAccent
+                                : Colors.cyanAccent,
+                          ),
+                          label: Text(
+                            _preferPrivateLibrary
+                                ? (isCompact ? '私有庫' : '私有圖庫優先')
+                                : (isCompact ? '網路圖' : '網路圖優先'),
+                            style: TextStyle(fontSize: isCompact ? 11 : 12),
+                          ),
+                          onPressed: () {
+                            setState(() =>
+                                _preferPrivateLibrary = !_preferPrivateLibrary);
+                            if (_searchQuery.trim().isNotEmpty) {
+                              _triggerKeywordFetch();
+                            }
                           },
                         ),
                       ),
@@ -3863,8 +4718,10 @@ String _lastGeminiError = '';
                     delegate: SliverChildBuilderDelegate(
                       (context, index) {
                         final item = items[index];
-                        final isSaved =
-                            _myNotebookItems.any((e) => e.url == item.url);
+                        final isSaved = _myNotebookItems.any((e) =>
+                            e.url == item.url ||
+                            e.id == item.id ||
+                            e.fullUrl == item.url);
 
                         return _buildSystemDraggableCard(
                           item: item,
@@ -4610,6 +5467,21 @@ String _lastGeminiError = '';
                         ),
                         IconButton(
                           icon: Icon(
+                            Icons.movie_filter_rounded,
+                            size: isCompact ? 18 : 22,
+                            color: Colors.cyanAccent,
+                          ),
+                          padding: isCompact
+                              ? const EdgeInsets.all(4)
+                              : const EdgeInsets.all(8),
+                          constraints: isCompact
+                              ? const BoxConstraints(minWidth: 30, minHeight: 30)
+                              : null,
+                          tooltip: '轉為有聲 MP4 貼至 LINE / IG / Messenger',
+                          onPressed: () => _copyAudioAsMp4ToClipboard(audio),
+                        ),
+                        IconButton(
+                          icon: Icon(
                             Icons.copy_rounded,
                             size: isCompact ? 18 : 22,
                           ),
@@ -4619,7 +5491,7 @@ String _lastGeminiError = '';
                           constraints: isCompact
                               ? const BoxConstraints(minWidth: 30, minHeight: 30)
                               : null,
-                          tooltip: '複製音檔至剪貼簿',
+                          tooltip: '複製 MP3（Discord 專用）',
                           onPressed: () => _copyRelayFileToClipboard(audio),
                         ),
                       ],
@@ -4904,6 +5776,95 @@ String _lastGeminiError = '';
     } catch (_) {}
   }
 
+  Future<void> _showHealthDiagnosticsDialog() async {
+    await _checkMemeRagHealth();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.monitor_heart_outlined,
+                color: Colors.greenAccent, size: 22),
+            SizedBox(width: 8),
+            Text('MemeRAG Demo 健康狀態檢查', style: TextStyle(fontSize: 16)),
+          ],
+        ),
+        content: SizedBox(
+          width: 390,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _buildHealthRow(
+                '後端連線狀態',
+                _isRagConnected ? '已連線 ($_ragBaseUrl)' : '離線 ($_ragBaseUrl)',
+                _isRagConnected,
+              ),
+              const SizedBox(height: 8),
+              _buildHealthRow(
+                '已載入向量知識庫',
+                '$_ragMemeCount 筆${_isRagFinetuned ? "（已微調 BGE）" : ""}',
+                _isRagConnected && _ragMemeCount > 0,
+              ),
+              const SizedBox(height: 8),
+              _buildHealthRow(
+                '線上搜圖通道',
+                _isRagConnected ? 'Google / Bing / Chinese-CLIP 就緒' : '待機中',
+                _isRagConnected,
+              ),
+              const SizedBox(height: 8),
+              _buildHealthRow(
+                '線上音效通道 (Myinstants)',
+                _isRagConnected ? '/api/sounds/search + MP4 轉碼就緒' : '備援模式',
+                _isRagConnected,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('關閉'),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.refresh, size: 16),
+            label: const Text('重新檢測'),
+            onPressed: () async {
+              Navigator.pop(ctx);
+              await _showHealthDiagnosticsDialog();
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHealthRow(String label, String detail, bool ok) {
+    return Row(
+      children: [
+        Icon(
+          ok ? Icons.check_circle : Icons.error_outline,
+          size: 18,
+          color: ok ? Colors.greenAccent : Colors.orangeAccent,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label,
+                  style: const TextStyle(
+                      fontSize: 13, fontWeight: FontWeight.w600)),
+              Text(detail,
+                  style: const TextStyle(fontSize: 11, color: Colors.white70)),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Future<void> _showApiKeySettingsDialog() async {
     final geminiCtrl = TextEditingController(
       text: _customGeminiApiKey.isNotEmpty ? _customGeminiApiKey : _geminiApiKey,
@@ -4911,65 +5872,92 @@ String _lastGeminiError = '';
     final giphyCtrl = TextEditingController(text: _giphyApiKey);
     final ragUrlCtrl = TextEditingController(text: _ragBaseUrl);
 
+    String urlError = '';
     final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('⚙️ API Key 與中心伺服器設定'),
-        content: SizedBox(
-          width: 380,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '設定儲存於本機；若連向遠端中心伺服器，則由伺服器統一執行搜圖與模型推論。',
-                style: TextStyle(fontSize: 12, color: Colors.white70),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: ragUrlCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'MemeRAG 伺服器網址',
-                  hintText: 'http://127.0.0.1:8000 或 https://api.example.com',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('⚙️ API Key 與中心伺服器設定'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '設定儲存於本機；若連向遠端中心伺服器，則由伺服器統一執行搜圖與模型推論。',
+                  style: TextStyle(fontSize: 12, color: Colors.white70),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: geminiCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Gemini API Key',
-                  hintText: 'AQ... 或 AIzaSy...',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ragUrlCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'MemeRAG 伺服器網址',
+                    hintText: 'http://127.0.0.1:8000 或 https://api.example.com',
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                    errorText: urlError.isEmpty ? null : urlError,
+                  ),
+                  onChanged: (_) {
+                    if (urlError.isNotEmpty) {
+                      setDialogState(() => urlError = '');
+                    }
+                  },
                 ),
-                obscureText: true,
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: giphyCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'GIPHY API Key（選填）',
-                  hintText: '填入後啟用 GIPHY 高速無損 GIF 檢索通道',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+                const SizedBox(height: 12),
+                TextField(
+                  controller: geminiCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Gemini API Key（選填，中心伺服器已內建）',
+                    hintText: 'AQ... 或 AIzaSy...',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  obscureText: true,
                 ),
-                obscureText: true,
-              ),
-            ],
+                const SizedBox(height: 12),
+                TextField(
+                  controller: giphyCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'GIPHY API Key（選填）',
+                    hintText: '填入後啟用 GIPHY 高速無損 GIF 檢索通道',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  obscureText: true,
+                ),
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                var raw = ragUrlCtrl.text.trim().replaceAll(RegExp(r'/+$'), '');
+                if (raw.isEmpty) {
+                  ragUrlCtrl.text = _defaultRagBaseUrl;
+                  Navigator.pop(ctx, true);
+                  return;
+                }
+                if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
+                  raw = 'https://$raw';
+                  ragUrlCtrl.text = raw;
+                }
+                final parsed = Uri.tryParse(raw);
+                if (parsed == null || parsed.host.isEmpty) {
+                  setDialogState(
+                      () => urlError = '網址格式無效，請輸入完整 http:// 或 https:// 網址');
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('儲存並同步'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('儲存並同步'),
-          ),
-        ],
       ),
     );
 
@@ -4990,14 +5978,16 @@ String _lastGeminiError = '';
           'rag_base_url': newRagUrl,
         }));
       } catch (_) {}
+      _healthConsecutiveFailures = 0;
       if (mounted) {
         setState(() {
           _customGeminiApiKey = newGemini;
           _giphyApiKey = newGiphy;
           _ragBaseUrl = newRagUrl;
+          _isRagConnected = false;
         });
       }
-      unawaited(_checkMemeRagHealth());
+      await _checkMemeRagHealth();
       await _syncKeysToBackend(
         geminiKey: newGemini.isNotEmpty ? newGemini : null,
         giphyKey: newGiphy,
@@ -5020,7 +6010,8 @@ String _lastGeminiError = '';
   }
 
   String _buildProxiedImageUrl(String rawUrl, {bool staticFrame = false}) {
-    if (rawUrl.toLowerCase().contains('giphy.com')) {
+    final lower = rawUrl.toLowerCase();
+    if (lower.contains('giphy.com') || lower.contains('supabase.co')) {
       return rawUrl;
     }
     if (!_isRagConnected ||
@@ -5041,9 +6032,10 @@ String _lastGeminiError = '';
     try {
       final resp = await http
           .get(Uri.parse('$_ragBaseUrl/api/health'))
-          .timeout(const Duration(seconds: 2));
+          .timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200) {
         final data = jsonDecode(utf8.decode(resp.bodyBytes));
+        _healthConsecutiveFailures = 0;
         if (!mounted) return;
         setState(() {
           _isRagConnected = true;
@@ -5056,9 +6048,34 @@ String _lastGeminiError = '';
         return;
       }
     } catch (_) {}
-    if (mounted && _isRagConnected) {
+    _healthConsecutiveFailures++;
+    if (mounted && _isRagConnected && _healthConsecutiveFailures >= 2) {
       setState(() => _isRagConnected = false);
     }
+  }
+
+  Future<void> _sendFavoriteTrainingFeedback({
+    required String query,
+    required MediaItem item,
+    required bool isPositive,
+  }) async {
+    try {
+      await http
+          .post(
+            Uri.parse('$_ragBaseUrl/api/feedback/click'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'query': query,
+              'title': item.title,
+              'description': item.tags
+                  .where((t) => t.trim().isNotEmpty)
+                  .join(', '),
+              'url': item.fullUrl ?? item.url,
+              'is_positive': isPositive,
+            }),
+          )
+          .timeout(const Duration(seconds: 5));
+    } catch (_) {}
   }
 
   void _sendMemeRagFeedback(MediaItem item) {
@@ -5367,21 +6384,26 @@ class _HoverPlayMemeImageState extends State<_HoverPlayMemeImage> {
     _isLoadingFirstFrame = true;
     await _imageDecodeSemaphore.acquire();
     try {
-      final targetUrl =
-          widget.staticUrl.isNotEmpty ? widget.staticUrl : widget.imageUrl;
-      final resp = await http
-          .get(Uri.parse(targetUrl))
-          .timeout(const Duration(seconds: 5));
-      if (!mounted) return;
-      if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
-        setState(() {
-          _staticImageBytes = resp.bodyBytes;
-          _firstFrameFailed = false;
-        });
-      } else {
-        setState(() => _firstFrameFailed = true);
+      final urlsToTry = <String>[
+        if (widget.staticUrl.isNotEmpty) widget.staticUrl,
+        if (widget.imageUrl.isNotEmpty && widget.imageUrl != widget.staticUrl)
+          widget.imageUrl,
+      ];
+      for (final targetUrl in urlsToTry) {
+        try {
+          final resp = await http
+              .get(Uri.parse(targetUrl))
+              .timeout(const Duration(seconds: 10));
+          if (!mounted) return;
+          if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
+            setState(() {
+              _staticImageBytes = resp.bodyBytes;
+              _firstFrameFailed = false;
+            });
+            return;
+          }
+        } catch (_) {}
       }
-    } catch (_) {
       if (mounted) setState(() => _firstFrameFailed = true);
     } finally {
       _imageDecodeSemaphore.release();
@@ -5401,13 +6423,21 @@ class _HoverPlayMemeImageState extends State<_HoverPlayMemeImage> {
           bytes = await f.readAsBytes();
         }
       } else {
-        final targetUrl =
-            widget.staticUrl.isNotEmpty ? widget.staticUrl : widget.imageUrl;
-        final resp = await http
-            .get(Uri.parse(targetUrl))
-            .timeout(const Duration(seconds: 5));
-        if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
-          bytes = resp.bodyBytes;
+        final urlsToTry = <String>[
+          if (widget.staticUrl.isNotEmpty) widget.staticUrl,
+          if (widget.imageUrl.isNotEmpty && widget.imageUrl != widget.staticUrl)
+            widget.imageUrl,
+        ];
+        for (final targetUrl in urlsToTry) {
+          try {
+            final resp = await http
+                .get(Uri.parse(targetUrl))
+                .timeout(const Duration(seconds: 10));
+            if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
+              bytes = resp.bodyBytes;
+              break;
+            }
+          } catch (_) {}
         }
       }
       if (bytes == null || bytes.isEmpty) {

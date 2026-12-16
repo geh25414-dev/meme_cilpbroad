@@ -1431,6 +1431,86 @@ def query_remote_gallery_hits(query: str, max_hits: int = 8) -> list[dict]:
         return []
 
 
+def query_trending_and_video_hits(
+    query: str,
+    max_hits: int = 8,
+    gif_only: bool = False,
+) -> list[dict]:
+    """檢索社群熱梗雷達 (trending_meme) 與動態影音切片動圖 (video_gif_meme)。"""
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return []
+    try:
+        collection = get_collection()
+        where_filter = (
+            {"source_type": "video_gif_meme"}
+            if gif_only
+            else {"source_type": {"$in": ["trending_meme", "video_gif_meme"]}}
+        )
+        existing = collection.get(where=where_filter, include=[])
+        total = len(existing.get("ids") or [])
+        if total == 0:
+            return []
+
+        vec = get_embedding(clean_q)
+        res = collection.query(
+            query_embeddings=[vec],
+            n_results=min(max(max_hits * 2, 12), total),
+            where=where_filter,
+            include=["metadatas", "distances"],
+        )
+
+        hits: list[dict] = []
+        q_lower = clean_q.lower()
+        for i, mid in enumerate((res.get("ids") or [[]])[0]):
+            meta = dict((res.get("metadatas") or [[]])[0][i] or {})
+            src_type = str(meta.get("source_type") or "")
+            local_path = str(meta.get("local_path") or "").strip()
+            public_url = str(meta.get("public_url") or meta.get("image_url") or "").strip()
+            if src_type == "video_gif_meme" and local_path and os.path.isfile(local_path):
+                from urllib.parse import quote
+                url = f"/api/local_meme/stream?path={quote(local_path)}"
+            elif public_url.startswith("http"):
+                url = public_url
+            else:
+                continue
+
+            is_anim = bool(meta.get("is_animated")) or src_type == "video_gif_meme" or url.lower().endswith(".gif")
+            if gif_only and not is_anim:
+                continue
+
+            name = str(meta.get("canonical_name") or "").strip()
+            ocr = str(meta.get("ocr_text") or "").strip()
+            scenarios = str(meta.get("scenarios") or "").strip()
+            combined_txt = f"{name} {ocr} {scenarios}".lower()
+            sim = max(0.0, 1.0 - float((res.get("distances") or [[]])[0][i]))
+            exact_sub = bool(name and q_lower in name.lower()) or bool(ocr and q_lower in ocr.lower())
+            score = sim + (0.20 if exact_sub else 0.0)
+            if score < 0.60 and not exact_sub:
+                continue
+
+            label = "影音切片動圖" if src_type == "video_gif_meme" else "社群熱梗雷達"
+            hits.append(
+                {
+                    "url": url,
+                    "full_url": url,
+                    "thumbnail_url": url,
+                    "title": name or ocr or label,
+                    "is_animated": is_anim,
+                    "source": label,
+                    "match_reason": f"{label}：{scenarios[:60] or ocr[:60] or name}",
+                    "is_chroma_kb": True,
+                    "similarity": round(sim, 4),
+                    "score": round(score, 4),
+                }
+            )
+
+        hits.sort(key=lambda x: x["score"], reverse=True)
+        return hits[:max_hits]
+    except Exception:
+        return []
+
+
 def query_search_miss_hits(query: str, max_hits: int = 6) -> list[dict]:
     """檢索人工補圖學習高權重錨點 (source_type='search_miss_correction')，確保相同或高度相似詞彙直接命中第一名。"""
     from urllib.parse import quote_plus
@@ -1728,7 +1808,8 @@ def rerank_web_grid(
         f"{lore_block}"
         f"這張網格圖中共有 {len(ordered_indices)} 張候選圖，每張圖左上角都有黃底黑字編號（{ordered_indices}）。\n"
         "若某格內是 2x2 四格小圖（標有 GIF 4F），代表該動圖從左上→右上→左下→右下的連續動作。\n"
-        "請仔細觀察每格的畫面人物、文字、表情與動作，選出最符合使用者情境的編號，依「最貼切到最不貼切」排序，"
+        "【嚴格剔除規則】：若某格是「梗圖網站／搜尋器宣傳海報（如『快取梗圖』、『免費使用』）、App 介紹圖、YouTube 影片大字封面、純文字教學資訊圖表」或與情境完全無關，請務必將該編號放入 excluded_indices 予以剔除！\n"
+        "請仔細觀察每格的畫面人物、文字、表情與動作，選出真正適合聊天發送的梗圖編號，依「最貼切到最不貼切」排序，"
         "並為每個選出的編號寫一句簡短的繁體中文 match_reason。"
     )
 
@@ -2119,6 +2200,23 @@ EMOTION_ACTION_KEYWORDS = (
 )
 
 
+def strip_conversational_filler(raw_query: str) -> str:
+    """移除口語找圖前綴／後綴（例如「我想要找一隻憤怒鳥」->「憤怒鳥」），保留真正的核心實體名詞。"""
+    q = (raw_query or "").strip()
+    if not q:
+        return ""
+    stripped = re.sub(
+        r"^(?:請問|麻煩|可以)?(?:幫我|替我|我想|我想要|我要|想|要)?(?:找一下|找一隻|找一張|找個|找|搜一下|搜一隻|搜一張|搜|有沒有|給我)+",
+        "",
+        q,
+    ).strip()
+    stripped = re.sub(r"(?:的)?(?:梗圖|圖片|迷因圖|表情包|圖|嗎|\?|？)+$", "", stripped).strip()
+    # 若剝除後仍留下有意義的核心詞（>= 2 字且不是純情境長句），採用剝除後詞彙
+    if len(stripped) >= 2 and len(stripped) <= 10 and not any(m in stripped for m in ("配", "其實", "但是", "結果", "然後")):
+        return stripped
+    return q
+
+
 def is_long_or_situational_query(raw_query: str) -> bool:
     """判斷是否走第二分流（長句／情境描述或純情緒動作短詞）。"""
     q = (raw_query or "").strip()
@@ -2179,6 +2277,9 @@ def find_kb_translation_for_long_query(raw_query: str) -> Optional[dict]:
                 std_name = str(meta.get("canonical_name") or "").strip()
                 if not std_name and aliases_list:
                     std_name = aliases_list[0]
+                # 避免 auto_learn 存下的長句直接覆蓋掉雙語情境翻譯
+                if len(std_name) > 8 or std_name == raw_query:
+                    continue
                 pub_url = str(meta.get("public_url") or "").strip()
                 kb_item = None
                 if pub_url.startswith("http"):
@@ -2202,31 +2303,87 @@ def find_kb_translation_for_long_query(raw_query: str) -> Optional[dict]:
                     "kb_item": kb_item,
                 }
 
-        if best_hit and best_hit["standard_name"] and best_hit["score"] >= 0.45:
+        if best_hit and best_hit["standard_name"] and best_hit["score"] >= 0.68 and best_hit["similarity"] >= 0.58:
             return best_hit
         return None
     except Exception:
         return None
 
 
-def condense_long_query_to_meme_name(raw_query: str) -> str:
-    """第二分流備援：知識庫無命中時，呼叫 Gemini 2.5 Flash 將長句濃縮為 1 個 2~5 字核心迷因名詞。"""
+SITUATIONAL_MEME_TRANSLATE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "inferred_mood": {
+            "type": "STRING",
+            "description": "猜測使用者現在的心情、想吐槽的感受或潛台詞（2~8字，例如：羨慕破防、考前腦內洗腦、敷衍微笑）",
+        },
+        "zh_queries": {
+            "type": "ARRAY",
+            "items": {"type": "STRING"},
+            "description": "2 組真正能搜出台灣／動漫反應梗圖的中文關鍵字（強制包含 梗圖，禁止直接照抄或截斷使用者原句）",
+        },
+        "en_queries": {
+            "type": "ARRAY",
+            "items": {"type": "STRING"},
+            "description": "2 組對應此心情與吐槽情境的歐美經典迷因關鍵字（強制包含 meme）",
+        },
+    },
+    "required": ["inferred_mood", "zh_queries", "en_queries"],
+}
+
+
+def translate_situational_query_to_meme_queries(raw_query: str) -> dict:
+    """第二分流：像人類群組梗圖大師一樣，先猜測使用者現在的心情與潛台詞，再翻譯成 2 組中文反應梗圖 + 2 組英文經典迷因關鍵字。"""
     prompt = (
-        f"使用者輸入了一段找梗圖的長句描述：「{raw_query}」。\n"
-        "請將這段描述濃縮成「1 個最核心的 2~5 字繁體中文迷因名稱或關鍵詞」（只回傳該詞本身，不要任何標點、解釋或引號）。"
+        f"使用者在聊天室想找一張梗圖來回應這句話或心情：「{raw_query}」。\n"
+        "請你不要直接截斷或照抄使用者的原句去搜網頁（那樣只會搜到無聊文章）！\n"
+        "請先**揣摩並猜測使用者現在是什麼心情、想表達什麼情緒或自嘲**，再聯想「真實群組聊天時大家會發哪幾種經典梗圖／動漫名場面／歐美迷因」：\n"
+        "範例思考：\n"
+        "- 輸入「別人輕易做到了我做不到的事」→ 心情是「羨慕破防、自我懷疑」→ zh_queries: [\"為什麼我就不行 梗圖\", \"破防 羨慕嫉妒 梗圖\"], en_queries: [\"jealous reaction meme\", \"when someone is better than you meme\"]\n"
+        "- 輸入「學習時腦袋一直播放音樂」→ 心情是「讀書分心、腦內洗腦循環」→ zh_queries: [\"考試 腦袋都是歌 梗圖\", \"讀書分心 梗圖\"], en_queries: [\"brain during exam music meme\", \"my last brain cell meme\"]\n\n"
+        "請注意：除非原句有明確點名角色或作品（如海綿寶寶、五條悟），否則 **zh_queries 絕對禁止直接照抄原句字面**，必須轉換成梗圖界常用的反應詞、台詞或情緒詞（且每組都要加上「梗圖」）。"
     )
     try:
         raw = call_gemini_rest(
             parts=[{"text": prompt}],
-            generation_config={"temperature": 0.1},
-            timeout=8,
+            generation_config={
+                "responseMimeType": "application/json",
+                "responseSchema": SITUATIONAL_MEME_TRANSLATE_SCHEMA,
+                "temperature": 0.4,
+            },
+            timeout=10,
         )
-        cleaned = re.split(r"[\r\n]", (raw or "").strip())[0].strip("「」\"'。， ")
-        if cleaned and len(cleaned) <= 12:
-            return cleaned
+        parsed = _parse_json_response(raw)
+        mood = str(parsed.get("inferred_mood") or "").strip()
+        zh_list = [str(x).strip() for x in (parsed.get("zh_queries") or []) if str(x).strip()][:2]
+        en_list = [str(x).strip() for x in (parsed.get("en_queries") or []) if str(x).strip()][:2]
+        zh_list = [q if ("梗圖" in q or "meme" in q.lower()) else f"{q} 梗圖" for q in zh_list]
+        if zh_list or en_list:
+            return {
+                "inferred_mood": mood or (zh_list[0] if zh_list else raw_query[:8]),
+                "zh_queries": zh_list,
+                "en_queries": en_list,
+                "zh_query": zh_list[0] if zh_list else (en_list[0] if en_list else raw_query),
+                "en_query": en_list[0] if en_list else "",
+                "short_label": mood or (zh_list[0] if zh_list else raw_query[:8]),
+            }
     except Exception:
         pass
-    return raw_query[:8].strip()
+    fallback = raw_query[:8].strip()
+    return {
+        "inferred_mood": fallback,
+        "zh_queries": [f"{fallback} 梗圖"],
+        "en_queries": [],
+        "zh_query": f"{fallback} 梗圖",
+        "en_query": "",
+        "short_label": fallback,
+    }
+
+
+def condense_long_query_to_meme_name(raw_query: str) -> str:
+    """相容包裝：回傳濃縮後的中文搜尋詞。"""
+    res = translate_situational_query_to_meme_queries(raw_query)
+    return res.get("short_label") or raw_query[:8].strip()
 
 
 THREE_TRACK_INTENT_SCHEMA = {
