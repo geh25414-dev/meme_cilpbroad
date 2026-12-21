@@ -514,8 +514,42 @@ async def submit_feedback(payload: FeedbackRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _get_public_base_url(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "127.0.0.1:8000").split(",")[0].strip()
+    return f"{proto}://{host}".rstrip("/")
+
+
+def _rewrite_result_urls_for_request(payload: dict, public_base: str) -> dict:
+    if not public_base:
+        return payload
+    new_results = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        for k in ("url", "full_url", "thumbnail_url"):
+            val = str(copy_item.get(k) or "").strip()
+            if val.startswith("/api/"):
+                copy_item[k] = f"{public_base}{val}"
+            elif val.startswith("http://127.0.0.1:8000/api/"):
+                copy_item[k] = f"{public_base}{val[len('http://127.0.0.1:8000'):]}"
+            elif val.startswith("http://localhost:8000/api/"):
+                copy_item[k] = f"{public_base}{val[len('http://localhost:8000'):]}"
+        new_results.append(copy_item)
+    return {**payload, "results": new_results}
+
+
 @app.get("/api/web/search")
-async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority: str = "private"):
+async def web_search(
+    request: Request,
+    q: str,
+    type: str = "all",
+    ai_rerank: bool = True,
+    priority: str = "private",
+    prefer_private: Optional[bool] = None,
+):
+    public_base = _get_public_base_url(request)
     raw_query = re.sub(r"\s+", " ", (q or "").strip())
     if not raw_query:
         return {
@@ -529,7 +563,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
             "results": [],
         }
     core_query = strip_conversational_filler(raw_query)
-    prefer_web = priority.strip().lower() == "web"
+    prefer_web = (priority.strip().lower() == "web") or (prefer_private is False)
 
     cache_key = (raw_query.lower(), type.lower(), ai_rerank, "web" if prefer_web else "private")
     cached = _WEB_SEARCH_CACHE.get(cache_key)
@@ -537,7 +571,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
         cached_ts, cached_payload = cached
         if time.monotonic() - cached_ts < _WEB_CACHE_TTL_SECONDS:
             _WEB_SEARCH_CACHE.move_to_end(cache_key)
-            return {**cached_payload, "query": q.strip(), "cached": True}
+            return _rewrite_result_urls_for_request({**cached_payload, "query": q.strip(), "cached": True}, public_base)
         _WEB_SEARCH_CACHE.pop(cache_key, None)
 
     gif_only = type.lower() == "gif"
@@ -600,7 +634,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
                 _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), payload)
                 if len(_WEB_SEARCH_CACHE) > _WEB_CACHE_MAX_SIZE:
                     _WEB_SEARCH_CACHE.popitem(last=False)
-                return payload
+                return _rewrite_result_urls_for_request(payload, public_base)
 
     kb_items: list[dict] = []
     kb_extra_query: str = ""
@@ -712,20 +746,17 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
     )
 
     merged: list[dict] = [] if prefer_web else [k for k in kb_items if not k.get("is_text_only_kb")]
-    if isinstance(res1, list):
-        merged.extend(res1)
-    if isinstance(res2, list):
-        merged.extend(res2)
-    if isinstance(res3, list):
-        merged.extend(res3)
-    if isinstance(res4, list):
-        merged.extend(res4)
-    if isinstance(giphy_res, list):
-        merged.extend(giphy_res)
+    # 多路查詢結果採輪流交錯合併（Round-Robin Interleave），確保英文經典迷因 (res3/res4) 與中文查詢同享進入前 16 名視覺重排的機會
+    valid_batches = [b for b in (res1, res2, res3, res4, giphy_res) if isinstance(b, list) and b]
+    max_batch_len = max((len(b) for b in valid_batches), default=0)
+    for idx in range(max_batch_len):
+        for batch in valid_batches:
+            if idx < len(batch):
+                merged.append(batch[idx])
     if prefer_web:
         merged.extend(k for k in kb_items if not k.get("is_text_only_kb"))
 
-    if not merged:
+    if len(merged) < 4:
         mkt = "en-US" if is_pure_en else ("ja-JP" if lang == "ja-JP" else "zh-TW")
         set_lang = "en" if is_pure_en else ("ja" if lang == "ja-JP" else "zh-Hant")
         bing_items = await asyncio.to_thread(
@@ -737,7 +768,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
         deduplicate_web_candidates_by_phash,
         merged,
         8,
-        12,
+        16,
     )
 
     priority_combined = sorted(
@@ -788,12 +819,13 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
                 cand_copy = dict(cand)
                 cand_copy["match_reason"] = hit.get("match_reason", "")
                 reordered.append(cand_copy)
-        for cand in top12:
-            if cand["url"] not in used and cand["url"] not in excluded_urls:
-                used.add(cand["url"])
-                reordered.append(cand)
-        if reordered:
-            candidates = reordered
+        # 嚴格過濾：若 Gemini 視覺重排已有挑出符合條件的圖，就不把未入選／不相關的雜圖塞回來；僅在 Gemini 未回傳任何結果時才退回未排除候選
+        if not (reranked.get("results") or []):
+            for cand in top12:
+                if cand["url"] not in used and cand["url"] not in excluded_urls:
+                    used.add(cand["url"])
+                    reordered.append(cand)
+        candidates = reordered
 
     payload = {
         "query": q.strip(),
@@ -810,7 +842,7 @@ async def web_search(q: str, type: str = "all", ai_rerank: bool = True, priority
     if len(_WEB_SEARCH_CACHE) > _WEB_CACHE_MAX_SIZE:
         _WEB_SEARCH_CACHE.popitem(last=False)
 
-    return payload
+    return _rewrite_result_urls_for_request(payload, public_base)
 
 
 def _read_local_meme_bytes(local_path: str) -> tuple[bytes, str]:

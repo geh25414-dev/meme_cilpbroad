@@ -216,6 +216,11 @@ void SniperBridge::Initialize(HWND main_hwnd, flutter::BinaryMessenger* messenge
           }
           PasteToTargetWindow(minimize_self);
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "minimizeSelf") {
+          if (main_hwnd_) {
+            ShowWindow(main_hwnd_, SW_MINIMIZE);
+          }
+          result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "isHotkeyRegistered") {
           result->Success(flutter::EncodableValue(hotkey_registered_));
         } else if (call.method_name() == "triggerCapture") {
@@ -235,17 +240,28 @@ void SniperBridge::Unregister() {
 }
 
 void SniperBridge::HandleHotkey() {
+  if (!main_hwnd_) return;
+
   HWND fg = GetForegroundWindow();
-  if (fg == main_hwnd_ && main_hwnd_) {
+  if (fg == main_hwnd_ && !IsIconic(main_hwnd_)) {
     ShowWindow(main_hwnd_, SW_MINIMIZE);
-    Sleep(220);
-    fg = GetForegroundWindow();
+    return;
   }
+
   if (fg && fg != main_hwnd_) {
     target_hwnd_ = fg;
   }
-  std::string proc_name = GetProcessFileName(target_hwnd_);
-  CaptureAndRunOcrAsync(target_hwnd_, proc_name);
+
+  if (IsIconic(main_hwnd_)) {
+    ShowWindow(main_hwnd_, SW_RESTORE);
+  }
+  SetWindowPos(main_hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+  SetForegroundWindow(main_hwnd_);
+  SetWindowPos(main_hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+  if (channel_) {
+    channel_->InvokeMethod("onQuickSummon", nullptr);
+  }
 }
 
 void SniperBridge::CaptureAndRunOcrAsync(HWND target_hwnd, std::string process_name) {

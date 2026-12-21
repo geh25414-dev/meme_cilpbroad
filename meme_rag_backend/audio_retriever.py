@@ -290,23 +290,35 @@ async def _fetch_bilibili_cjk(query: str) -> list[dict[str, Any]]:
         return []
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "zh-TW,zh;q=0.9"}
     items: list[dict[str, Any]] = []
+    seen_bvids: set[str] = set()
     async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=5.0) as client:
         # 先取得 buvid3 cookie 避免 B站 412 阻擋
         await client.get("https://www.bilibili.com/")
-        search_url = (
-            f"https://api.bilibili.com/x/web-interface/search/type"
-            f"?search_type=video&keyword={quote(query)}&duration=1"
-        )
-        r = await client.get(search_url, headers={"Referer": "https://search.bilibili.com/"})
-        if r.status_code != 200:
-            return []
-        raw_results = ((r.json().get("data") or {}).get("result") or [])
-        short_candidates = []
-        for entry in raw_results:
-            dur_sec = _parse_bili_duration_sec(entry.get("duration", ""))
-            if 0 < dur_sec <= 20.0 and entry.get("bvid"):
-                short_candidates.append((entry, dur_sec))
-            if len(short_candidates) >= 5:
+        search_keywords = [query]
+        if "音效" not in query:
+            search_keywords.append(f"{query} 音效")
+
+        short_candidates: list[tuple[dict[str, Any], float]] = []
+        for kw in search_keywords:
+            search_url = (
+                f"https://api.bilibili.com/x/web-interface/search/type"
+                f"?search_type=video&keyword={quote(kw)}&duration=1"
+            )
+            r = await client.get(search_url, headers={"Referer": "https://search.bilibili.com/"})
+            if r.status_code != 200:
+                continue
+            raw_results = ((r.json().get("data") or {}).get("result") or [])
+            for entry in raw_results:
+                bvid = str(entry.get("bvid") or "").strip()
+                if not bvid or bvid in seen_bvids:
+                    continue
+                dur_sec = _parse_bili_duration_sec(entry.get("duration", ""))
+                if 0 < dur_sec <= 30.0:
+                    seen_bvids.add(bvid)
+                    short_candidates.append((entry, dur_sec))
+                if len(short_candidates) >= 8:
+                    break
+            if len(short_candidates) >= 8:
                 break
 
         for entry, dur_sec in short_candidates:
@@ -408,15 +420,46 @@ async def search_multi_source_audios(
         except Exception:
             return []
 
-    batches = await asyncio.gather(
+    _CJK_SOUND_SYNONYMS = {
+        "笑死": "laugh",
+        "好笑": "laugh",
+        "爆笑": "laughter",
+        "震驚": "vine boom",
+        "嚇": "jumpscare",
+        "哭": "sad",
+        "難過": "sad violin",
+        "無言": "bruh",
+        "尷尬": "crickets",
+        "打臉": "emotional damage",
+        "勝利": "victory",
+        "鼓掌": "applause",
+        "生氣": "angry",
+        "尖叫": "scream",
+        "警告": "alert",
+        "放屁": "fart",
+        "貓": "meow",
+        "狗": "bark",
+    }
+    en_syn = ""
+    if q_clean and re.search(r"[\u4e00-\u9fff]", q_clean):
+        for k, v in _CJK_SOUND_SYNONYMS.items():
+            if k in q_clean:
+                en_syn = v
+                break
+
+    tasks = [
         _guarded(_fetch_myinstants(q_clean, page=page)),
         _guarded(_fetch_voicemod_tuna(q_clean, page=page)),
         _guarded(_fetch_101soundboards(q_clean)),
         _guarded(_fetch_voicy(q_clean)),
         _guarded(_fetch_bilibili_cjk(q_clean)),
         _guarded(_fetch_freesound(q_clean)),
-        return_exceptions=True,
-    )
+    ]
+    if en_syn:
+        tasks.append(_guarded(_fetch_myinstants(en_syn, page=page)))
+        tasks.append(_guarded(_fetch_voicemod_tuna(en_syn, page=page)))
+
+    batches = await asyncio.gather(*tasks, return_exceptions=True)
 
     merged: list[dict[str, Any]] = []
     seen_urls: set[str] = set()

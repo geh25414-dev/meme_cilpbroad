@@ -99,6 +99,7 @@ class _HomeScreenState extends State<HomeScreen>
   late TabController _tabController;
   late final AppLifecycleListener _lifecycleListener;
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
   final ScrollController _memeScrollController = ScrollController();
   final ScrollController _gifScrollController = ScrollController();
   final ScrollController _audioScrollController = ScrollController();
@@ -148,6 +149,7 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, String> _mediaDistillStates = {};
   final Map<String, String> _mediaDistillSummaries = {};
   bool _isTeachingMiss = false;
+  bool _autoMinimizeAfterCopy = true;
   bool _isRagFinetuned = false;
   int _ragMemeCount = 0;
   Timer? _ragHealthTimer;
@@ -209,6 +211,18 @@ class _HomeScreenState extends State<HomeScreen>
         return AppExitResponse.exit;
       },
     );
+
+    if (Platform.isWindows) {
+      _sniperChannel.setMethodCallHandler((call) async {
+        if (call.method == 'onQuickSummon' && mounted) {
+          _searchFocusNode.requestFocus();
+          _searchController.selection = TextSelection(
+            baseOffset: 0,
+            extentOffset: _searchController.text.length,
+          );
+        }
+      });
+    }
 
     unawaited(_initBackendStartup());
 
@@ -357,6 +371,7 @@ class _HomeScreenState extends State<HomeScreen>
     _cleanupLocalBackendSync();
     _tabController.dispose();
     _searchController.dispose();
+    _searchFocusNode.dispose();
     _memeScrollController.dispose();
     _gifScrollController.dispose();
     _audioScrollController.dispose();
@@ -3556,6 +3571,7 @@ String _lastGeminiError = '';
           duration: const Duration(seconds: 3),
         ),
       );
+      unawaited(_minimizeWindowAfterCopy());
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -3630,6 +3646,7 @@ String _lastGeminiError = '';
           duration: Duration(seconds: 3),
         ),
       );
+      unawaited(_minimizeWindowAfterCopy());
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -3637,6 +3654,14 @@ String _lastGeminiError = '';
     } finally {
       if (mounted) setState(() => _isProcessing = false);
     }
+  }
+
+  Future<void> _minimizeWindowAfterCopy() async {
+    if (!_autoMinimizeAfterCopy || !Platform.isWindows) return;
+    await Future.delayed(const Duration(milliseconds: 160));
+    try {
+      await _sniperChannel.invokeMethod('minimizeSelf');
+    } catch (_) {}
   }
 
   // ignore: unused_element
@@ -4426,6 +4451,7 @@ String _lastGeminiError = '';
                     Expanded(
                       child: TextField(
                         controller: _searchController,
+                        focusNode: _searchFocusNode,
                         style: TextStyle(fontSize: isCompact ? 13 : 14),
                         textInputAction: TextInputAction.search,
                         onSubmitted: (_) => _triggerKeywordFetch(),
@@ -5857,10 +5883,14 @@ String _lastGeminiError = '';
       final savedGemini = (data['gemini_api_key'] ?? '').toString().trim();
       final savedGiphy = (data['giphy_api_key'] ?? '').toString().trim();
       final savedRagUrl = (data['rag_base_url'] ?? '').toString().trim();
+      final savedAutoMinimize = data['auto_minimize_after_copy'];
       if (!mounted) return;
       setState(() {
         _customGeminiApiKey = savedGemini;
         _giphyApiKey = savedGiphy;
+        if (savedAutoMinimize is bool) {
+          _autoMinimizeAfterCopy = savedAutoMinimize;
+        }
         if (savedRagUrl.startsWith('http://') ||
             savedRagUrl.startsWith('https://')) {
           _ragBaseUrl = savedRagUrl.replaceAll(RegExp(r'/+$'), '');
@@ -6015,6 +6045,7 @@ String _lastGeminiError = '';
     final ragUrlCtrl = TextEditingController(text: _ragBaseUrl);
 
     String urlError = '';
+    bool autoMinimizeDraft = _autoMinimizeAfterCopy;
     final saved = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -6067,6 +6098,20 @@ String _lastGeminiError = '';
                     isDense: true,
                   ),
                   obscureText: true,
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('複製後自動縮小視窗',
+                      style: TextStyle(fontSize: 13)),
+                  subtitle: const Text(
+                    '支援全局熱鍵 Alt + Q 隨時喚出／隱藏搜尋視窗',
+                    style: TextStyle(fontSize: 11, color: Colors.white60),
+                  ),
+                  value: autoMinimizeDraft,
+                  onChanged: (v) =>
+                      setDialogState(() => autoMinimizeDraft = v),
                 ),
               ],
             ),
@@ -6122,6 +6167,7 @@ String _lastGeminiError = '';
           'gemini_api_key': newGemini,
           'giphy_api_key': newGiphy,
           'rag_base_url': newRagUrl,
+          'auto_minimize_after_copy': autoMinimizeDraft,
         }));
       } catch (_) {}
       _healthConsecutiveFailures = 0;
@@ -6130,6 +6176,7 @@ String _lastGeminiError = '';
           _customGeminiApiKey = newGemini;
           _giphyApiKey = newGiphy;
           _ragBaseUrl = newRagUrl;
+          _autoMinimizeAfterCopy = autoMinimizeDraft;
           _isRagConnected = false;
         });
       }

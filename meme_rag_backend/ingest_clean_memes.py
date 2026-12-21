@@ -160,12 +160,27 @@ async def ingest_memestw(limit: int = 50) -> int:
             print("[CleanMemes] 警告：Playwright 無法啟動，略過 memes.tw。")
             return 0
         page = await retriever._context.new_page()
+        seen_mids: set[str] = set()
+        max_pages = max(1, (limit // 20) + 2) if limit > 0 else 10
         try:
-            await page.goto("https://memes.tw/wtf/api", wait_until="domcontentloaded", timeout=15000)
-            raw_text = await page.inner_text("body")
-            data = json.loads(raw_text)
-            if isinstance(data, list):
-                items = data[:limit] if limit > 0 else data
+            for p_num in range(1, max_pages + 1):
+                api_url = "https://memes.tw/wtf/api" if p_num == 1 else f"https://memes.tw/wtf/api?page={p_num}"
+                await page.goto(api_url, wait_until="domcontentloaded", timeout=15000)
+                raw_text = await page.inner_text("body")
+                data = json.loads(raw_text)
+                if not isinstance(data, list) or not data:
+                    break
+                added_in_page = 0
+                for row in data:
+                    mid = str(row.get("id") or "")
+                    if mid and mid not in seen_mids:
+                        seen_mids.add(mid)
+                        items.append(row)
+                        added_in_page += 1
+                if added_in_page == 0 or (limit > 0 and len(items) >= limit):
+                    break
+            if limit > 0:
+                items = items[:limit]
         finally:
             await page.close()
     except Exception as exc:
