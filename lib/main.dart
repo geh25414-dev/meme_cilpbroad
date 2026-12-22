@@ -6349,45 +6349,55 @@ String _lastGeminiError = '';
         if (list.isNotEmpty) {
           _aiNotebookMatchReasons.clear();
           _aiNotebookSimilarities.clear();
+          final seenMediaKeys = <String>{};
+          final dedupedHits = <MediaItem>[];
+          for (final hit in list) {
+            final path = (hit['file_path'] ?? '').toString();
+            final itemId = (hit['id'] ?? path).toString();
+            final mediaKey = path.trim().isNotEmpty
+                ? path.trim().toLowerCase()
+                : itemId;
+            if (!seenMediaKeys.add(mediaKey)) continue;
+
+            final double simVal = (hit['similarity'] ?? 0.0) is num
+                ? (hit['similarity'] as num).toDouble()
+                : 0.0;
+            final int simRounded = (simVal * 100).round();
+            if (simRounded <= 0) continue;
+            final simPct = '$simRounded%';
+            final reason = (hit['match_reason'] ?? '').toString();
+            final meta = hit['metadata'] is Map
+                ? Map<String, dynamic>.from(hit['metadata'] as Map)
+                : <String, dynamic>{};
+            final ocr = (meta['ocr_and_lyrics'] ?? '').toString().trim();
+            final aliases =
+                (meta['community_aliases'] ?? '').toString().trim();
+            final firstAlias = aliases
+                .split(RegExp(r'[,，]'))
+                .map((e) => e.trim())
+                .firstWhere((e) => e.isNotEmpty, orElse: () => '');
+            final cleanTitle = (ocr.isNotEmpty && ocr != '無')
+                ? ocr
+                : (firstAlias.isNotEmpty
+                    ? firstAlias
+                    : path.split(RegExp(r'[\\/]')).last);
+            if (reason.isNotEmpty) {
+              _aiNotebookMatchReasons[itemId] = reason;
+            }
+            _aiNotebookSimilarities[itemId] = simPct;
+            final isRemote = path.startsWith('http');
+            dedupedHits.add(MediaItem(
+              id: itemId,
+              title: cleanTitle,
+              url: path,
+              sourceName: 'MemeRAG AI 檢索',
+              isLocalFile: !isRemote,
+              isAnimated: _detectAnimatedByUrl(path),
+            ));
+          }
           setState(() {
             _aiExpandedHint = expHint;
-            _aiSearchResults = list.map((hit) {
-              final path = (hit['file_path'] ?? '').toString();
-              final itemId = (hit['id'] ?? path).toString();
-              final double simVal = (hit['similarity'] ?? 0.0) is num
-                  ? (hit['similarity'] as num).toDouble()
-                  : 0.0;
-              final simPct = '${(simVal * 100).round()}%';
-              final reason = (hit['match_reason'] ?? '').toString();
-              final meta = hit['metadata'] is Map
-                  ? Map<String, dynamic>.from(hit['metadata'] as Map)
-                  : <String, dynamic>{};
-              final ocr = (meta['ocr_and_lyrics'] ?? '').toString().trim();
-              final aliases =
-                  (meta['community_aliases'] ?? '').toString().trim();
-              final firstAlias = aliases
-                  .split(RegExp(r'[,，]'))
-                  .map((e) => e.trim())
-                  .firstWhere((e) => e.isNotEmpty, orElse: () => '');
-              final cleanTitle = (ocr.isNotEmpty && ocr != '無')
-                  ? ocr
-                  : (firstAlias.isNotEmpty
-                      ? firstAlias
-                      : path.split(RegExp(r'[\\/]')).last);
-              if (reason.isNotEmpty) {
-                _aiNotebookMatchReasons[itemId] = reason;
-              }
-              _aiNotebookSimilarities[itemId] = simPct;
-              final isRemote = path.startsWith('http');
-              return MediaItem(
-                id: itemId,
-                title: cleanTitle,
-                url: path,
-                sourceName: 'MemeRAG AI 檢索',
-                isLocalFile: !isRemote,
-                isAnimated: _detectAnimatedByUrl(path),
-              );
-            }).toList();
+            _aiSearchResults = dedupedHits;
           });
           return;
         }

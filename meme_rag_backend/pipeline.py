@@ -1010,7 +1010,32 @@ def search_memes_with_expansion(
         except Exception:
             pass
 
-    candidates_list = list(candidates_by_id.values())
+    # 依圖片內容雜湊 (file_hash)、語意指紋與實際媒體路徑／網址去重，保留最高相似度者
+    dedup_by_media: dict[str, dict] = {}
+    for c in candidates_by_id.values():
+        meta = c.get("metadata") or {}
+        file_hash = str(meta.get("file_hash") or "").strip().lower()
+        fp_key = (c.get("file_path") or "").strip()
+        if fp_key and not fp_key.startswith("http"):
+            fp_key = os.path.normcase(os.path.normpath(fp_key))
+
+        if file_hash:
+            media_key = f"hash:{file_hash}"
+        elif is_notebook_scope:
+            canon = str(meta.get("canonical_name") or "").strip().lower()
+            vdesc = str(meta.get("visual_description") or "").strip().lower()
+            if canon and len(vdesc) >= 12:
+                media_key = f"desc:{canon}|{vdesc[:60]}"
+            else:
+                media_key = fp_key or str(c.get("id") or "")
+        else:
+            media_key = fp_key or str(c.get("id") or "")
+
+        prev = dedup_by_media.get(media_key)
+        if prev is None or float(c.get("similarity") or 0.0) > float(prev.get("similarity") or 0.0):
+            dedup_by_media[media_key] = c
+
+    candidates_list = list(dedup_by_media.values())
     max_log_views = max(
         (math.log1p(max(0, int((c["metadata"] or {}).get("view_count") or 0))) for c in candidates_list),
         default=0.0,
@@ -1048,7 +1073,7 @@ def search_memes_with_expansion(
         c["composite_score"] = round(composite, 4)
 
     candidates = sorted(
-        candidates_list,
+        [c for c in candidates_list if float(c.get("similarity") or 0.0) >= 0.005],
         key=lambda x: x["composite_score"],
         reverse=True,
     )
