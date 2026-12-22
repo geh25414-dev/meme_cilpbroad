@@ -2030,8 +2030,10 @@ def distill_media_bytes_to_kb(
 
         tags_str = ", ".join(domain_tags)
         scenarios_str = ", ".join(scenarios)
+        hint_doc_part = f"使用者標籤：{user_hint.strip()} | " if user_hint.strip() else ""
         document_text = (
             f"主題：{canonical_name} | "
+            f"{hint_doc_part}"
             f"圖中文字台詞：{ocr_text} | "
             f"畫面描述：{visual_desc} | "
             f"作品角色標籤：{tags_str} | "

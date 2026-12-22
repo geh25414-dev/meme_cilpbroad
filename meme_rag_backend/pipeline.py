@@ -2338,35 +2338,40 @@ def find_kb_translation_for_long_query(raw_query: str) -> Optional[dict]:
 SITUATIONAL_MEME_TRANSLATE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
+        "query_type": {
+            "type": "STRING",
+            "description": "必選三者之一：'situation'（情境/心情/對話吐槽）、'visual_description'（畫面敘述，例如人物特徵+動作如金髮白人小孩拍手、黑貓大叫）、'exact_name'（明確的梗圖/角色原名或台詞）",
+        },
         "inferred_mood": {
             "type": "STRING",
-            "description": "猜測使用者現在的心情、想吐槽的感受或潛台詞（2~8字，例如：羨慕破防、考前腦內洗腦、敷衍微笑）",
+            "description": "若為 situation：猜測使用者現在的心情（2~8字）；若為 visual_description：保留核心畫面關鍵詞（如：金髮白人小孩拍手）；若為 exact_name：保留原名",
         },
         "zh_queries": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
-            "description": "2 組真正能搜出台灣／動漫反應梗圖的中文關鍵字（強制包含 梗圖，禁止直接照抄或截斷使用者原句）",
+            "description": "2 組中文搜尋關鍵字（強制包含 梗圖）。若為 visual_description 必須完整保留人物特徵與動作（不可改編成其他無關梗）；若為 situation 則翻譯成反應梗圖",
         },
         "en_queries": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
-            "description": "2 組對應此心情與吐槽情境的歐美經典迷因關鍵字（強制包含 meme）",
+            "description": "2 組對應的英文搜尋關鍵字（強制包含 meme）。若為 visual_description 請精準直譯畫面外觀與動作（如 blonde kid clapping meme）",
         },
     },
-    "required": ["inferred_mood", "zh_queries", "en_queries"],
+    "required": ["query_type", "inferred_mood", "zh_queries", "en_queries"],
 }
 
 
 def translate_situational_query_to_meme_queries(raw_query: str) -> dict:
-    """第二分流：像人類群組梗圖大師一樣，先猜測使用者現在的心情與潛台詞，再翻譯成 2 組中文反應梗圖 + 2 組英文經典迷因關鍵字。"""
+    """三軌意圖分流：區分情境猜心情（situation）、畫面敘述直譯（visual_description）、原本名字直搜（exact_name）。"""
     prompt = (
-        f"使用者在聊天室想找一張梗圖來回應這句話或心情：「{raw_query}」。\n"
-        "請你不要直接截斷或照抄使用者的原句去搜網頁（那樣只會搜到無聊文章）！\n"
-        "請先**揣摩並猜測使用者現在是什麼心情、想表達什麼情緒或自嘲**，再聯想「真實群組聊天時大家會發哪幾種經典梗圖／動漫名場面／歐美迷因」：\n"
-        "範例思考：\n"
-        "- 輸入「別人輕易做到了我做不到的事」→ 心情是「羨慕破防、自我懷疑」→ zh_queries: [\"為什麼我就不行 梗圖\", \"破防 羨慕嫉妒 梗圖\"], en_queries: [\"jealous reaction meme\", \"when someone is better than you meme\"]\n"
-        "- 輸入「學習時腦袋一直播放音樂」→ 心情是「讀書分心、腦內洗腦循環」→ zh_queries: [\"考試 腦袋都是歌 梗圖\", \"讀書分心 梗圖\"], en_queries: [\"brain during exam music meme\", \"my last brain cell meme\"]\n\n"
-        "請注意：除非原句有明確點名角色或作品（如海綿寶寶、五條悟），否則 **zh_queries 絕對禁止直接照抄原句字面**，必須轉換成梗圖界常用的反應詞、台詞或情緒詞（且每組都要加上「梗圖」）。"
+        f"使用者在梗圖搜尋框輸入了：「{raw_query}」。\n"
+        "請先嚴格判斷這句輸入屬於以下哪一種查詢類型（`query_type`）：\n"
+        "1. `situation`（情境／心情）：使用者在講一個生活情境、對話或情緒（例如「別人輕易做到了我做不到的事」、「學習時腦袋一直播放音樂」、「不想上班」）。\n"
+        "   → 請先猜測使用者現在的心情（`inferred_mood`），再聯想群組聊天會發的反應梗圖中英文關鍵字。\n"
+        "2. `visual_description`（畫面敘述）：使用者在描述「某張圖長什麼樣子、誰在做什麼動作」（例如「金髮白人小孩拍手」、「黑貓在餐桌大叫」、「戴墨鏡點頭的狗」）。\n"
+        "   → **嚴禁過度聯想或改編成別的梗（例如把小孩拍手改成李奧納多或公民凱恩）！** 必須忠實保留畫面中的主角特徵與動作，`zh_queries` 與 `en_queries` 請精準對應外觀與動作（例如「金髮白人小孩 拍手 梗圖」、「blonde white kid clapping meme」）。\n"
+        "3. `exact_name`（原本名字）：使用者直接打了特定梗圖、角色或台詞名稱（例如「海綿寶寶 這工作真是超爛的」、「pepe sad」）。\n"
+        "   → 直接以原名稱搜尋，不需改編。\n"
     )
     try:
         raw = call_gemini_rest(
@@ -2374,28 +2379,37 @@ def translate_situational_query_to_meme_queries(raw_query: str) -> dict:
             generation_config={
                 "responseMimeType": "application/json",
                 "responseSchema": SITUATIONAL_MEME_TRANSLATE_SCHEMA,
-                "temperature": 0.4,
+                "temperature": 0.25,
             },
             timeout=10,
         )
         parsed = _parse_json_response(raw)
+        qtype = str(parsed.get("query_type") or "situation").strip().lower()
+        if qtype not in ("situation", "visual_description", "exact_name"):
+            qtype = "situation"
         mood = str(parsed.get("inferred_mood") or "").strip()
         zh_list = [str(x).strip() for x in (parsed.get("zh_queries") or []) if str(x).strip()][:2]
         en_list = [str(x).strip() for x in (parsed.get("en_queries") or []) if str(x).strip()][:2]
-        zh_list = [q if ("梗圖" in q or "meme" in q.lower()) else f"{q} 梗圖" for q in zh_list]
+        if qtype == "exact_name":
+            zh_list = [raw_query.strip()]
+            en_list = en_list[:1]
+        else:
+            zh_list = [q if ("梗圖" in q or "meme" in q.lower()) else f"{q} 梗圖" for q in zh_list]
         if zh_list or en_list:
             return {
-                "inferred_mood": mood or (zh_list[0] if zh_list else raw_query[:8]),
+                "query_type": qtype,
+                "inferred_mood": mood or (zh_list[0] if zh_list else raw_query.strip()),
                 "zh_queries": zh_list,
                 "en_queries": en_list,
-                "zh_query": zh_list[0] if zh_list else (en_list[0] if en_list else raw_query),
+                "zh_query": zh_list[0] if zh_list else (en_list[0] if en_list else raw_query.strip()),
                 "en_query": en_list[0] if en_list else "",
-                "short_label": mood or (zh_list[0] if zh_list else raw_query[:8]),
+                "short_label": mood or (zh_list[0] if zh_list else raw_query.strip()),
             }
     except Exception:
         pass
-    fallback = raw_query[:8].strip()
+    fallback = raw_query.strip()[:32]
     return {
+        "query_type": "visual_description",
         "inferred_mood": fallback,
         "zh_queries": [f"{fallback} 梗圖"],
         "en_queries": [],
@@ -2408,7 +2422,7 @@ def translate_situational_query_to_meme_queries(raw_query: str) -> dict:
 def condense_long_query_to_meme_name(raw_query: str) -> str:
     """相容包裝：回傳濃縮後的中文搜尋詞。"""
     res = translate_situational_query_to_meme_queries(raw_query)
-    return res.get("short_label") or raw_query[:8].strip()
+    return res.get("short_label") or raw_query.strip()
 
 
 THREE_TRACK_INTENT_SCHEMA = {

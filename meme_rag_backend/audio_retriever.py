@@ -330,14 +330,14 @@ async def _fetch_bilibili_cjk(query: str) -> list[dict[str, Any]]:
                 if not cid:
                     continue
                 pr = await client.get(
-                    f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=16&fnval=16"
+                    f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=16&fnval=1"
                 )
                 pdata = pr.json().get("data") or {}
-                audios = ((pdata.get("dash") or {}).get("audio") or [])
-                stream_url = str(audios[0].get("baseUrl") or "") if audios else ""
+                durls = pdata.get("durl") or []
+                stream_url = str(durls[0].get("url") or "") if durls else ""
                 if not stream_url:
-                    durls = pdata.get("durl") or []
-                    stream_url = str(durls[0].get("url") or "") if durls else ""
+                    audios = ((pdata.get("dash") or {}).get("audio") or [])
+                    stream_url = str(audios[0].get("baseUrl") or "") if audios else ""
                 if not stream_url.startswith("http"):
                     continue
                 items.append(

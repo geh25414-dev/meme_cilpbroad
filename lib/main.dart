@@ -3199,6 +3199,11 @@ String _lastGeminiError = '';
     final exists = _myNotebookItems.any((e) =>
         e.url == item.url || e.id == item.id || e.fullUrl == item.url);
     final bool isAnim = item.isAnimated || _detectAnimatedByUrl(item.url);
+    final favQuery = _searchQuery.trim();
+    final initialTags = <String>{
+      ...item.tags.where((t) => t.trim().isNotEmpty && t.trim() != item.sourceName.trim()),
+      if (favQuery.isNotEmpty) favQuery,
+    }.toList();
 
     setState(() {
       if (exists) {
@@ -3213,7 +3218,7 @@ String _lastGeminiError = '';
             url: item.url,
             fullUrl: item.url,
             sourceName: item.sourceName,
-            tags: item.tags.isEmpty ? [item.sourceName] : item.tags,
+            tags: initialTags,
             isLocalFile: false,
             isAudio: item.isAudio,
             isAnimated: isAnim,
@@ -3223,7 +3228,6 @@ String _lastGeminiError = '';
     });
     await _saveCurrentAccountNotebook();
 
-    final favQuery = _searchQuery.trim();
     if (favQuery.isNotEmpty) {
       unawaited(_sendFavoriteTrainingFeedback(
         query: favQuery,
@@ -3307,12 +3311,17 @@ String _lastGeminiError = '';
             }
           }
 
+          final distillHint = <String>{
+            if (favQuery.isNotEmpty) favQuery,
+            if (item.title.trim().isNotEmpty) item.title.trim(),
+            ...initialTags.where((e) => e.trim().isNotEmpty),
+          }.join(' ');
           _enrichNotebookItemWithGeminiVision(item.id, bytes, mime);
           unawaited(_triggerReverseImageDistillInBackground(
             item.id,
             bytes,
             mime,
-            '${item.title} ${item.tags.join(" ")}'.trim(),
+            distillHint,
             publicUrl: finalUrl,
           ));
         } catch (_) {}

@@ -656,12 +656,21 @@ async def web_search(
                 kb_lore = str(kb_res["kb_item"].get("match_reason") or "")
         else:
             trans = await asyncio.to_thread(translate_situational_query_to_meme_queries, core_query)
+            qtype = str(trans.get("query_type") or "situation").strip().lower()
             zh_meme_queries = list(trans.get("zh_queries") or [])
             en_meme_queries = list(trans.get("en_queries") or [])
             search_term = zh_meme_queries[0] if zh_meme_queries else trans["zh_query"]
             mood_label = trans.get("inferred_mood") or trans.get("short_label") or search_term
-            route_mode = "llm_condense"
-            route_hint = f"[猜測心情: {mood_label}]"
+            if qtype == "visual_description":
+                route_mode = "visual_description"
+                route_hint = f"[畫面敘述: {mood_label}]"
+            elif qtype == "exact_name":
+                route_mode = "direct"
+                route_hint = f"[直搜原名: {search_term}]"
+                use_visual_rerank = False
+            else:
+                route_mode = "llm_condense"
+                route_hint = f"[猜測心情: {mood_label}]"
     else:
         # 第一分流：純專有名詞短詞（<= 8 字且非純情緒／動作）-> 徹底關閉視覺網格重排，保留 Google 原生排序
         use_visual_rerank = False
@@ -961,6 +970,16 @@ def _build_audio_headers(target_url: str) -> dict[str, str]:
         referer = "https://www.101soundboards.com/"
     elif "bilibili" in low or "bilivideo" in low or "hdslb" in low:
         referer = "https://www.bilibili.com/"
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": referer,
+            "Origin": "https://www.bilibili.com",
+            "Range": "bytes=0-",
+            "Accept": "*/*",
+        }
     elif "voicy" in low:
         referer = "https://www.voicy.network/"
     return {
@@ -989,12 +1008,57 @@ async def audio_proxy(url: str):
     if not clean_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="無效的音訊網址")
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
             r = await client.get(clean_url, headers=_build_audio_headers(clean_url))
-            if r.status_code != 200 or not r.content:
+            if r.status_code not in (200, 206) or not r.content:
                 raise HTTPException(status_code=502, detail=f"音訊代理下載失敗 (HTTP {r.status_code})")
-            ct = r.headers.get("content-type") or "audio/mpeg"
-            return Response(content=r.content, media_type=ct)
+            ct = (r.headers.get("content-type") or "audio/mpeg").lower()
+            raw_bytes = r.content
+            is_video_or_dash = (
+                "video/" in ct
+                or "octet-stream" in ct
+                or ".m4s" in clean_url.lower()
+                or ".mp4" in clean_url.lower()
+                or "bilivideo.com" in clean_url.lower()
+            )
+            if is_video_or_dash:
+                import shutil
+                import subprocess
+
+                ffmpeg_exe = shutil.which("ffmpeg")
+                if not ffmpeg_exe:
+                    try:
+                        import imageio_ffmpeg
+
+                        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                    except Exception:
+                        ffmpeg_exe = None
+                if ffmpeg_exe:
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [
+                            ffmpeg_exe,
+                            "-y",
+                            "-i",
+                            "pipe:0",
+                            "-vn",
+                            "-t",
+                            "20",
+                            "-c:a",
+                            "libmp3lame",
+                            "-b:a",
+                            "128k",
+                            "-f",
+                            "mp3",
+                            "pipe:1",
+                        ],
+                        input=raw_bytes,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        return Response(content=proc.stdout, media_type="audio/mpeg")
+            return Response(content=raw_bytes, media_type=ct)
     except HTTPException:
         raise
     except Exception as exc:
