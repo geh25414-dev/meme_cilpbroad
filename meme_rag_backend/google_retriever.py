@@ -52,10 +52,8 @@ class ResidentGoogleImagesRetriever:
                 return
 
             launch_args = [
-                "--headless=new",
                 "--disable-gpu",
                 "--no-sandbox",
-                "--window-position=-32000,-32000",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-dev-shm-usage",
             ]
@@ -63,10 +61,11 @@ class ResidentGoogleImagesRetriever:
                 if self._playwright is None:
                     self._playwright = await async_playwright().start()
 
+                # 優先使用 Playwright 內建 Chromium Headless Shell（真正無視窗，絕不會出現在 Windows Alt+Tab）
                 attempts = [
+                    ("Playwright 內建 Chromium (Headless Shell)", {"headless": True, "args": launch_args}),
                     ("Microsoft Edge (msedge)", {"channel": "msedge", "headless": True, "args": launch_args}),
                     ("Google Chrome (chrome)", {"channel": "chrome", "headless": True, "args": launch_args}),
-                    ("Playwright 內建 Chromium", {"headless": True, "args": launch_args}),
                 ]
                 launched_name = ""
                 for label, kwargs in attempts:

@@ -848,14 +848,47 @@ String _lastGeminiError = '';
 
   /// 解析 Klipy / Tenor / GIPHY 等網頁連結，強制優先抽出 .gif / .webp（最後才退回 .mp4）
   Future<String> _resolveWebPageToDirectMediaUrl(String url) async {
-    final lower = url.toLowerCase();
-    if (lower.endsWith('.gif') ||
-        lower.endsWith('.webp') ||
-        lower.endsWith('.mp4') ||
-        lower.endsWith('.png') ||
-        lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg')) {
+    final parsedUri = Uri.tryParse(url);
+    final lowerPath = (parsedUri?.path ?? url).toLowerCase();
+    if (lowerPath.endsWith('.gif') ||
+        lowerPath.endsWith('.webp') ||
+        lowerPath.endsWith('.mp4') ||
+        lowerPath.endsWith('.png') ||
+        lowerPath.endsWith('.jpg') ||
+        lowerPath.endsWith('.jpeg')) {
       return url;
+    }
+
+    // Tenor 網頁連結（常見於 Discord 複製的 GIF 連結）：直接嘗試 .gif 重導向與 oEmbed API
+    if (parsedUri != null &&
+        parsedUri.host.toLowerCase().contains('tenor.com') &&
+        parsedUri.path.toLowerCase().contains('/view/')) {
+      try {
+        final noQuery = url.split('?').first.replaceAll(RegExp(r'/+$'), '');
+        final gifCandidate = noQuery.endsWith('.gif') ? noQuery : '$noQuery.gif';
+        final headResp = await http
+            .head(Uri.parse(gifCandidate), headers: {
+              'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            })
+            .timeout(const Duration(seconds: 6));
+        final ct = (headResp.headers['content-type'] ?? '').toLowerCase();
+        if (headResp.statusCode == 200 && ct.contains('image/')) {
+          return gifCandidate;
+        }
+      } catch (_) {}
+      try {
+        final oembedUri = Uri.https('tenor.com', '/oembed', {'url': url});
+        final oeResp =
+            await http.get(oembedUri).timeout(const Duration(seconds: 6));
+        if (oeResp.statusCode == 200) {
+          final oeJson = jsonDecode(utf8.decode(oeResp.bodyBytes));
+          final directUrl = (oeJson['url'] ?? '').toString().trim();
+          if (directUrl.startsWith('http')) {
+            return directUrl;
+          }
+        }
+      } catch (_) {}
     }
 
     try {
@@ -933,19 +966,26 @@ String _lastGeminiError = '';
       final keyword =
           slug.replaceAll(RegExp(r'-\d+$'), '').replaceAll('-', ' ');
       if (keyword.isNotEmpty) {
-        final bingUri = Uri.https('www.bing.com', '/images/async', {
-          'q': 'site:klipy.com $keyword gif',
-          'count': '5',
-          'qft': '+filterui:photo-animatedgif',
-        });
-        try {
-          final bResp =
-              await http.get(bingUri).timeout(const Duration(seconds: 6));
-          final m = RegExp(
-                  r'murl&quot;:&quot;(https?://[^&]+?\.(?:gif|webp))&quot;')
-              .firstMatch(utf8.decode(bResp.bodyBytes));
-          if (m != null) return m.group(1)!;
-        } catch (_) {}
+        for (final bq in [
+          'site:klipy.com $keyword gif',
+          '$keyword klipy gif',
+        ]) {
+          final bingUri = Uri.https('www.bing.com', '/images/async', {
+            'q': bq,
+            'count': '5',
+            'qft': '+filterui:photo-animatedgif',
+          });
+          try {
+            final bResp = await http.get(bingUri, headers: {
+              'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            }).timeout(const Duration(seconds: 6));
+            final m = RegExp(
+                    r'murl&quot;:&quot;(https?://[^&]+?\.(?:gif|webp))&quot;')
+                .firstMatch(utf8.decode(bResp.bodyBytes));
+            if (m != null) return m.group(1)!;
+          } catch (_) {}
+        }
       }
     }
 
@@ -6347,7 +6387,7 @@ String _lastGeminiError = '';
               'item_ids': allowedRefs,
             }),
           )
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 25));
       if (resp.statusCode == 200) {
         final data = jsonDecode(utf8.decode(resp.bodyBytes));
         final List<dynamic> list = data['results'] ?? [];

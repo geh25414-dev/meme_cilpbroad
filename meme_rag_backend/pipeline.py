@@ -1082,7 +1082,7 @@ def search_memes_with_expansion(
 
     ranked_indices = [c["index"] for c in candidates[:top_k]]
 
-    if use_rerank and len(candidates) > 1:
+    if use_rerank and len(candidates) > 1 and not (is_notebook_scope and len(candidates) <= 3):
         candidates_text = "\n".join(
             [
                 f"[{c['index']}] 別名:{c['metadata'].get('community_aliases', '')} | "
@@ -1772,6 +1772,7 @@ def rerank_web_grid(
     top_k: int = 12,
     fallback_urls: Optional[dict[str, str]] = None,
     kb_lore: str = "",
+    strict_visual: bool = False,
 ) -> dict:
     """平行下載候選圖拼成帶編號網格圖（最多 12 張、下載總超時 1.5 秒），呼叫 Gemini 視覺重排並產出一句話 match_reason。"""
     clean_q = user_query.strip()
@@ -1828,9 +1829,17 @@ def rerank_web_grid(
         if kb_lore
         else ""
     )
+    strict_block = (
+        f"\n【畫面敘述嚴格驗證模式】：使用者正在尋找特定畫面的梗圖（「{clean_q}」）。"
+        "請逐格看圖驗證：只有畫面真的符合所描述的主角特徵與動作的圖片才能選入 ranked_items；"
+        "凡是主角不對、動作不對、無關人物或商品照，請務必填入 excluded_indices 剔除！\n"
+        if strict_visual
+        else ""
+    )
     prompt = (
-        f"使用者想尋找最符合以下情境的梗圖或動圖：「{clean_q}」。\n"
+        f"使用者想尋找最符合以下{'畫面敘述' if strict_visual else '情境'}的梗圖或動圖：「{clean_q}」。\n"
         f"{lore_block}"
+        f"{strict_block}"
         f"這張網格圖中共有 {len(ordered_indices)} 張候選圖，每張圖左上角都有黃底黑字編號（{ordered_indices}）。\n"
         "若某格內是 2x2 四格小圖（標有 GIF 4F），代表該動圖從左上→右上→左下→右下的連續動作。\n"
         "【嚴格剔除規則】：若某格是「梗圖網站／搜尋器宣傳海報（如『快取梗圖』、『免費使用』）、App 介紹圖、YouTube 影片大字封面、純文字教學資訊圖表」或與情境完全無關，請務必將該編號放入 excluded_indices 予以剔除！\n"
@@ -1874,28 +1883,29 @@ def rerank_web_grid(
     except Exception:
         pass
 
-    # 補齊其餘未列出的有效圖片（跳過明確被排除的誤判圖），最後補上未能下載的 URL
-    for idx in ordered_indices:
-        if idx not in seen_indices and idx not in excluded_indices:
-            seen_indices.add(idx)
-            ranked_results.append(
-                {
-                    "url": tiles[idx][0],
-                    "index": idx,
-                    "is_animated_sampled": tiles[idx][2],
-                    "match_reason": "候選補充排序",
-                }
-            )
-    for idx, url in enumerate(candidates, start=1):
-        if idx not in tiles:
-            ranked_results.append(
-                {
-                    "url": url,
-                    "index": idx,
-                    "is_animated_sampled": False,
-                    "match_reason": "原搜尋結果",
-                }
-            )
+    # 嚴格畫面敘述模式下，若視覺模型已選出符合圖或剔除清單，不再補回未通過驗證的圖片
+    if not (strict_visual and (ranked_results or excluded_indices)):
+        for idx in ordered_indices:
+            if idx not in seen_indices and idx not in excluded_indices:
+                seen_indices.add(idx)
+                ranked_results.append(
+                    {
+                        "url": tiles[idx][0],
+                        "index": idx,
+                        "is_animated_sampled": tiles[idx][2],
+                        "match_reason": "候選補充排序",
+                    }
+                )
+        for idx, url in enumerate(candidates, start=1):
+            if idx not in tiles:
+                ranked_results.append(
+                    {
+                        "url": url,
+                        "index": idx,
+                        "is_animated_sampled": False,
+                        "match_reason": "原搜尋結果",
+                    }
+                )
 
     return {
         "query": clean_q,
@@ -2202,6 +2212,15 @@ EMOTION_ACTION_KEYWORDS = (
     "下班",
     "厭世",
     "社恐",
+    "大叫",
+    "尖叫",
+    "斜眼",
+    "點頭",
+    "搖頭",
+    "抱頭",
+    "比讚",
+    "跳舞",
+    "搖擺",
     "無言",
     "生氣",
     "震驚",

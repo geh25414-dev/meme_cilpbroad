@@ -242,6 +242,14 @@ async def lifespan(_app: FastAPI):
         get_gemini_api_key()
     except Exception as exc:
         print(f"[MemeRAG] 警告：API Key 初始化檢查未通過：{exc}")
+    # 背景預熱 Chinese-CLIP，避免首次畫面敘述搜尋逾時
+    async def _bg_warm_clip():
+        try:
+            from clip_engine import query_clip_visual_hits
+            await asyncio.to_thread(query_clip_visual_hits, "cat", 1)
+        except Exception:
+            pass
+    asyncio.create_task(_bg_warm_clip())
     get_collection()
     _giphy_http_client = httpx.AsyncClient(timeout=2.0)
     try:
@@ -600,8 +608,22 @@ async def web_search(
         reverse=True,
     )
     if not gif_only:
-        if not prefer_web and priority_hits and (len(priority_hits) >= 6 or priority_hits[0].get("score", 0) >= 0.72):
-            if len(priority_hits) >= 6:
+        is_situational_or_desc = is_long_or_situational_query(core_query)
+        top_score = float(priority_hits[0].get("score", 0)) if priority_hits else 0.0
+        # 僅在「高信心命中 (>= 0.78)」且非僅靠 CLIP 猜測時才直接截胡回傳自有圖庫
+        top_hit = priority_hits[0] if priority_hits else {}
+        allow_early_private = (
+            not prefer_web
+            and bool(priority_hits)
+            and top_score >= 0.78
+            and (
+                top_hit.get("is_search_miss_anchor")
+                or top_hit.get("is_local_spongebob")
+                or (not is_situational_or_desc and top_hit.get("source") != "Chinese-CLIP 視覺比對")
+            )
+        )
+        if allow_early_private:
+            if len(priority_hits) >= 1:
                 top_mode = (
                     "search_miss_correction"
                     if priority_hits[0].get("is_search_miss_anchor")
@@ -809,13 +831,14 @@ async def web_search(
             12,
             fallback_map,
             kb_lore,
+            route_mode == "visual_description",
         )
         by_url = {c["url"]: c for c in top12}
         excluded_urls = set(reranked.get("excluded_urls") or [])
         reordered: list[dict] = []
         used: set[str] = set()
-        # 僅在「經典梗圖優先」模式下將知識庫置頂圖優先保留
-        if not prefer_web:
+        # 僅在「經典梗圖優先」且非嚴格畫面敘述模式下，將知識庫置頂圖優先保留
+        if not prefer_web and route_mode != "visual_description":
             for c in top12:
                 if c.get("is_chroma_kb") and not c.get("is_text_only_kb") and c["url"] not in used:
                     used.add(c["url"])
@@ -1010,6 +1033,19 @@ async def audio_proxy(url: str):
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
             r = await client.get(clean_url, headers=_build_audio_headers(clean_url))
+            if r.status_code in (403, 567) and any(
+                k in clean_url.lower() for k in ("bilibili", "bilivideo", "hdslb")
+            ):
+                # 部分 B 站 CDN 節點會拒絕 Origin 或 Range 標頭，改用精簡標頭重試
+                fallback_headers = {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Referer": "https://www.bilibili.com/",
+                    "Accept": "*/*",
+                }
+                r = await client.get(clean_url, headers=fallback_headers)
             if r.status_code not in (200, 206) or not r.content:
                 raise HTTPException(status_code=502, detail=f"音訊代理下載失敗 (HTTP {r.status_code})")
             ct = (r.headers.get("content-type") or "audio/mpeg").lower()

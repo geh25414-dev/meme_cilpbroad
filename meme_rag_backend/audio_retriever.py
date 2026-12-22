@@ -334,7 +334,15 @@ async def _fetch_bilibili_cjk(query: str) -> list[dict[str, Any]]:
                 )
                 pdata = pr.json().get("data") or {}
                 durls = pdata.get("durl") or []
-                stream_url = str(durls[0].get("url") or "") if durls else ""
+                stream_url = ""
+                if durls:
+                    cand_urls = [str(durls[0].get("url") or "")] + [
+                        str(u) for u in (durls[0].get("backup_url") or [])
+                    ]
+                    stream_url = next(
+                        (u for u in cand_urls if u.startswith("http") and "mcdn." not in u),
+                        cand_urls[0] if cand_urls else "",
+                    )
                 if not stream_url:
                     audios = ((pdata.get("dash") or {}).get("audio") or [])
                     stream_url = str(audios[0].get("baseUrl") or "") if audios else ""
